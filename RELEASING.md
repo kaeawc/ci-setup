@@ -29,8 +29,9 @@ The owner decides everything else: a crate's first publish, secrets, repository 
 
 Before anything is published, the run repeats CI at the merged commit and builds the crate from its package.
 Then, in this order: the `pin` job, which is only for a tool with a `binary.json` (an action) and is skipped without
-one, makes the pinning commit and the `v<version>` tag on it; the `release` job checks that commit pins this version
-with the archives' checksums and creates the GitHub release (`--verify-tag`); then crates.io. Without a `binary.json`,
+one, makes the pinning commit; the `release` job checks that commit pins this version with the archives' checksums,
+creates the `v<version>` tag on it and right after the GitHub release (`--verify-tag`), so no tag exists without its
+files; then crates.io. Without a `binary.json`,
 `release` creates the tag on the merged commit. The pinning commit is the merged commit's child and changes only
 `binary.json`: the archives are built from the merged commit, so their checksums can't be in it. Nothing is pushed
 to `main`, so code merged after the release can't get under the tag, and no ruleset needs a bypass. Whoever pins
@@ -47,8 +48,8 @@ them: once the tag exists, that run skips crates.io.
 - **No tag yet:** nothing is out. If a rerun doesn't help, fix the code with a pull request that also raises the
   version, or revert the version change to give up. Don't leave it: until then, any merge that touches
   `Cargo.toml` or `release.yml`, even a dependency update, releases the version.
-- **Tagged, but no release:** the rerun reuses the tag, if it is the merged commit's child pinning these archives,
-  and completes the release. Any other commit under the tag is an error: tags are never moved or deleted, so release
+- **Tagged, but no release:** the rerun reuses the tag, if it is the pinning commit of this run (its tree is the merged
+  commit's with only `binary.json` replaced), and completes the release. The build artifacts are kept 30 days, as long as a rerun is allowed. Any other commit under the tag is an error: tags are never moved or deleted, so release
   a fixed version.
 - **Tagged, but not on crates.io:** the rerun publishes it, and does nothing if it is already there.
 - **A bad version is out:** release a fixed one. Tags and published versions never change. The owner can

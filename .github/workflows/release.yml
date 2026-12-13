@@ -1,9 +1,10 @@
 name: Release
 
 # A push to main whose Cargo.toml version has no `v<version>` tag is a release: build the binaries,
-# create the `v<version>` tag, then the GitHub release, publish to crates.io. A tool with a binary.json (an action)
+# create the GitHub release with the `v<version>` tag, publish to crates.io. A tool with a binary.json (an action)
 # has the tag on a pinning commit: the release commit's child that changes binary.json alone (job `pin`, optional),
-# so the commit a tag names runs the binary of its own release. Any other push stops after `plan`. A pull
+# so the commit a tag names runs the binary of its own release. The tag is created by `release`, right before the
+# release, so no tag exists without its files. Any other push stops after `plan`. A pull
 # request that touches this file, and a manual run, build everything and publish nothing.
 #
 # Nothing is published unless CI passes at this commit. It runs here, because main's own CI run can
@@ -115,7 +116,7 @@ jobs:
           name: dist-${{ matrix.target }}
           path: dist
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
   # The crate as crates.io users get it, built from its .crate.
   package:
@@ -131,9 +132,9 @@ jobs:
       - run: cargo package --locked
 
   # OPTIONAL, only for a tool with an action (a binary.json): the commit the tag names. A child of the release
-  # commit that changes binary.json alone, made with the git data API, with the tag v<version> created on it. No
-  # branch is pushed and no ruleset needs a bypass. A rerun reuses the tag if it is that commit. Without a
-  # binary.json this job does nothing and `release` tags the release commit itself.
+  # commit that changes binary.json alone, made with the git data API. No branch is pushed, no ruleset needs a bypass,
+  # and no tag is made: `release` tags it. A rerun reuses an existing tag's commit only if its tree is the release
+  # commit's with binary.json replaced. Without a binary.json this job does nothing and `release` tags the release commit itself.
   pin:
     needs: [plan, checks, build, package]
     if: needs.plan.outputs.release == 'true'
@@ -171,7 +172,6 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       TAG: v${{ needs.plan.outputs.version }}
       VERSION: ${{ needs.plan.outputs.version }}
       PINNED: ${{ needs.pin.outputs.sha }}
@@ -189,13 +189,17 @@ jobs:
           merge-multiple: true
       - if: env.PINNED != ''
         run: node scripts/pin.js check "$VERSION" . dist
-      # A rerun after the release was made, but not filled, completes it.
+      # A rerun after the release was made, but not filled, completes it. With a pinning commit the tag is created
+      # here, right before the release: a tag that exists already has to be on that commit.
       - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           elif [[ -n "$PINNED" ]]; then
+            scripts/tag-release.sh "$VERSION" "$PINNED"
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
           else
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
