@@ -23,7 +23,7 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `action.yml`, `index.js`, `binary.json`: the action, its launcher, and the release it pins.
 - `tests/cli.rs`, `tests/fake/`: the built binary and the action against a fake GitHub on this machine. Needs git
   and node.
-- `scripts/pin-binary.sh`, `scripts/pin.js`: the release run's pinning commit and tag, and the checks on them.
+- `scripts/pin-binary.sh`, `scripts/tag-release.sh`, `scripts/pin.js`: the release run's pinning commit, its tag and the checks on them.
 - `scripts/bench.py`: times it against the same work one after another, from a server on this machine.
 - `.github/workflows/try.yml`: by hand, the same against GitHub's own cache service.
 
@@ -64,10 +64,9 @@ Merging a version change publishes it. Do it without asking once the version is 
 [RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes.
 
 Here the release run makes the tag's commit: a child of the release commit that changes only `binary.json` (the
-version and the three SHA-256s), made with the git data API by `scripts/pin-binary.sh`, with `v<version>` created on it
-and `gh release create --verify-tag` after. Users pin the tag's commit, and Dependabot's update runs that release. Nothing
-is pushed to `main`, no ruleset has a bypass, no tag ever moves. A rerun reuses an existing tag only if it is that child
-with those checksums. `main`'s own `binary.json` stays on the previous release until a normal pull request, "Pin release
+version and the three SHA-256s), made with the git data API by `scripts/pin-binary.sh`, and the `release` job
+creates `v<version>` on it right before `gh release create --verify-tag`, so no tag exists without its files. Users pin the tag's commit, and Dependabot's update runs that release. Nothing
+is pushed to `main`, no ruleset has a bypass, no tag ever moves. A rerun reuses an existing tag only if its commit's tree is the release commit's with only `binary.json` replaced. `main`'s own `binary.json` stays on the previous release until a normal pull request, "Pin release
 X in the action", copies the tag's: until then `main` warns that it runs the older binary.
 
 ## Main is red

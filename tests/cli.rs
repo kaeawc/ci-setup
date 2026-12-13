@@ -647,7 +647,7 @@ fn the_action_runs_nothing_else() {
 fn the_action_says_when_it_is_older_than_its_release() {
     let job = Job::new("before");
     let skip = [("skip", "toolchain deps")];
-    let says = "::warning title=ci-setup::this commit is 9.9.9, but still runs 9.9.8: pin the later commit whose binary.json names 9.9.9";
+    let says = "::warning title=ci-setup::this commit is 9.9.9, but still runs 9.9.8: pin the commit of the v9.9.9 tag, whose binary.json names 9.9.9";
     job.action_of("9.9.9", "9.9.8", None, &skip).expect(0, &[says, "ready"]);
     let same = job.action(None, &skip);
     same.expect(0, &["ready"]);
@@ -952,15 +952,78 @@ fn a_release_tag_needs_a_binary_json_that_pins_the_built_archives() {
     fs::write(refs, format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "tag", "sha": "{sha}"}}}}]"#)).expect("write");
     assert!(pin(&["tag", "1.2.3", refs]).2.contains("not a lightweight tag"));
 
-    // A rerun reuses the tag only if it is the release commit's child pinning these archives.
-    fs::write(file, &rendered).expect("write");
-    let (release, commit) = ("c".repeat(40), dir.join("commit.json"));
-    let commit = commit.to_str().expect("utf8");
-    fs::write(commit, format!(r#"{{"sha": "{sha}", "parents": [{{"sha": "{release}"}}]}}"#)).expect("write");
-    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, file]).0);
-    fs::write(commit, format!(r#"{{"sha": "{sha}", "parents": [{{"sha": "{sha}"}}]}}"#)).expect("write");
-    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, file]).2.contains("not the release commit"));
-    fs::write(commit, format!(r#"{{"sha": "{sha}", "parents": [{{"sha": "{release}"}}]}}"#)).expect("write");
-    fs::write(file, rendered.replace(&"1".repeat(64), &"f".repeat(64))).expect("write");
-    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, file]).2.contains("is not the built archive's"));
+    // A rerun reuses the tag only if it is the release commit's child whose tree is the release commit's with only
+    // binary.json replaced. The trees are made by git itself, so the SHA computed here is git's.
+    let repo = dir.join("repo");
+    fs::create_dir_all(&repo).expect("create");
+    let git = |args: &[&str], input: &str| {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("git");
+        std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), input.as_bytes()).expect("write");
+        let out = child.wait_with_output().expect("git");
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).expect("utf8").trim().to_owned()
+    };
+    git(&["init", "-q"], "");
+    let old_text = fs::read_to_string(old).expect("read");
+    let (old_blob, new_blob) = (git(&["hash-object", "-w", "--stdin"], &old_text), git(&["hash-object", "-w", "--stdin"], &rendered));
+    let (other, nested) = (git(&["hash-object", "-w", "--stdin"], "other\n"), git(&["hash-object", "-w", "--stdin"], "nested\n"));
+    let sub = git(&["mktree"], &format!("100644 blob {nested}\tfile\n"));
+    // `a.b` sorts before the directory `a` (as `a/`) in git, which is where a naive sort differs.
+    let entries = |binary: &str, extra: &str| {
+        format!("100644 blob {binary}\tbinary.json\n100644 blob {other}\ta.b\n040000 tree {sub}\ta\n100755 blob {other}\trun.sh\n{extra}")
+    };
+    let tree_of = |text: String| git(&["mktree"], &text);
+    let tree_json = |binary: &str| {
+        let list: Vec<String> = [
+            ("binary.json", "100644", "blob", binary),
+            ("a.b", "100644", "blob", &other),
+            ("a", "040000", "tree", &sub),
+            ("run.sh", "100755", "blob", &other),
+        ]
+        .iter()
+        .map(|(path, mode, kind, sha)| format!(r#"{{"path": "{path}", "mode": "{mode}", "type": "{kind}", "sha": "{sha}"}}"#))
+        .collect();
+        format!(r#"{{"truncated": false, "tree": [{}]}}"#, list.join(","))
+    };
+    let (release_tree, pinned_tree) = (tree_of(entries(&old_blob, "")), tree_of(entries(&new_blob, "")));
+    let extra_tree = tree_of(entries(&new_blob, &format!("100644 blob {other}\tEXTRA\n")));
+    let wrong_blob = git(&["hash-object", "-w", "--stdin"], &rendered.replace(&"1".repeat(64), &"f".repeat(64)));
+    let wrong_tree = tree_of(entries(&wrong_blob, ""));
+    assert_ne!(release_tree, pinned_tree);
+
+    let (release, commit, tree_file) = ("c".repeat(40), dir.join("commit.json"), dir.join("tree.json"));
+    let (commit, tree_file) = (commit.to_str().expect("utf8"), tree_file.to_str().expect("utf8"));
+    fs::write(tree_file, tree_json(&old_blob)).expect("write");
+    let commit_json =
+        |parent: &str, tree: &str| format!(r#"{{"sha": "{sha}", "parents": [{{"sha": "{parent}"}}], "tree": {{"sha": "{tree}"}}}}"#);
+    fs::write(commit, commit_json(&release, &pinned_tree)).expect("write");
+    let (ok, _, err) = pin(&["reuse", "1.2.3", dist, &release, commit, tree_file, old]);
+    assert!(ok, "{err}");
+    fs::write(commit, commit_json(&sha, &pinned_tree)).expect("write");
+    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, tree_file, old]).2.contains("not the release commit"));
+    // Another file changed too, binary.json pinning other checksums, or the release commit's own tree.
+    for tree in [&extra_tree, &wrong_tree, &release_tree] {
+        fs::write(commit, commit_json(&release, tree)).expect("write");
+        let (ok, _, err) = pin(&["reuse", "1.2.3", dist, &release, commit, tree_file, old]);
+        assert!(!ok && err.contains(&format!("whose tree is {tree}, not {pinned_tree}")), "{err}");
+    }
+    fs::write(tree_file, r#"{"truncated": true, "tree": []}"#).expect("write");
+    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, tree_file, old]).2.contains("tree is incomplete"));
+
+    // The release job's tag: none yet, on the pinning commit, or on another one.
+    let refs_for = |commit: &str| format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "commit", "sha": "{commit}"}}}}]"#);
+    fs::write(refs, "[]").expect("write");
+    assert!(pin(&["same", "1.2.3", refs, &sha]).0);
+    fs::write(refs, refs_for(&sha)).expect("write");
+    assert!(pin(&["same", "1.2.3", refs, &sha]).0);
+    fs::write(refs, refs_for(&release)).expect("write");
+    assert!(pin(&["same", "1.2.3", refs, &sha]).2.contains("not on this run's pinning commit"));
 }

@@ -49,7 +49,7 @@ function warnBeforeThePin() {
   const manifest = join(__dirname, "Cargo.toml");
   const version = existsSync(manifest) && /^version = "(.+)"$/m.exec(readFileSync(manifest, "utf8"))?.[1];
   if (version && version !== pin.version) {
-    const instead = `pin the later commit whose binary.json names ${version}`;
+    const instead = `pin the commit of the v${version} tag, whose binary.json names ${version}`;
     console.log(`::warning title=ci-setup::this commit is ${version}, but still runs ${pin.version}: ${instead}`);
   }
 }
