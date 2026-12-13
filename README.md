@@ -100,7 +100,8 @@ otherwise the newest.
 `ci-setup prune` deletes from a profile's directory what the build no longer uses. Run it as a step of its own after the
 build and before the save, with the job's cargo commands run once more as `--message-format=json`. Everything is fresh,
 so nothing is built. The action doesn't do it for you: it runs before the build, and which commands the job builds
-with is the job's to say.
+with is the job's to say. It puts the binary it ran on the `PATH` of the later steps, so they call it as `ci-setup`.
+`prune` is in the first release after 0.2.0: until `binary.json` pins that one, the action's binary has no `prune`.
 
 ```yaml
 - run: |
@@ -114,11 +115,15 @@ with is the job's to say.
 - The `compiler-artifact` and `build-script-executed` messages name every file in use with the 16 hex digits cargo puts
   in its name. In `deps`, `build` and `.fingerprint` of each `--profile-dir` (default `target/debug`; repeatable, give
   those the job built), an entry with such a hash that no message names is deleted. A binary of your own, which has no
-  hash in the name cargo reports, is found through its hard link in `deps`.
+  hash in the name cargo reports, is found through its hard link in `deps`. A unit that cargo reports by a path with
+  no hash and no such link (a cdylib) keeps every entry with its package's or target's name, and a `cargo doc` unit its
+  `doc-*` fingerprints: more stays than needed, never less.
+- Every file must end with `build-finished` and `success: true`: a failed or cut-short command doesn't name every unit.
+  A symlinked profile directory is refused, and a symlinked `deps`, `build` or `.fingerprint` is skipped.
 - Nothing else is touched: not `incremental`, not the registry and git caches, and not a name that isn't `name-hash`
   with a lowercase 16-digit hash. If cargo changes how it names files, the entry stays larger or the next build compiles
   more, never wrong.
-- A command that printed no unit, a file that can't be read, or a directory in which no entry has a hash from the
+- A command that printed no unit or didn't finish successfully, a file that can't be read, or a directory in which no entry has a hash from the
   messages is exit code 10, and nothing is deleted. A directory without `deps`, `build` and `.fingerprint` is 2.
 - Measured on this repository (`cargo test --no-run`, then `codegen-units = 64` under `[profile.dev]` and again, then
   `cargo test --no-run --message-format=json > m.json && ci-setup prune m.json`; x86_64 Linux VM, 4 cores, 2026-12-13):

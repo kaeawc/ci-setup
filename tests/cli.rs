@@ -811,6 +811,44 @@ mod prune {
         assert_eq!(left(&profile), before);
     }
 
+    /// A failed command, or one cut short, doesn't name every unit: it deletes nothing, and says 10.
+    #[test]
+    fn a_failed_or_cut_short_command_deletes_nothing() {
+        let profile = target("unfinished");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let before = left(&profile);
+        let good = root.join("good.json");
+        messages(&good, A);
+        let text = fs::read_to_string(&good).expect("read");
+        let (failed, cut) = (root.join("failed.json"), root.join("cut.json"));
+        fs::write(&failed, text.replace("\"success\":true", "\"success\":false")).expect("write");
+        fs::write(&cut, text.lines().filter(|l| !l.contains("build-finished")).collect::<Vec<_>>().join("\n")).expect("write");
+        for files in [[&failed], [&cut]] {
+            let out = prune(root, &profile, &[&good, files[0]]);
+            assert_eq!(out.status.code(), Some(10), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(left(&profile), before);
+        }
+    }
+
+    /// A symlinked `deps` or profile directory is not followed out of `target`.
+    #[test]
+    fn a_symlinked_directory_is_not_followed() {
+        let profile = target("symlink");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let file = root.join("m.json");
+        messages(&file, A);
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).expect("mkdir");
+        fs::write(outside.join(format!("libfoo-{B}.rlib")), "x").expect("write");
+        fs::remove_dir_all(profile.join("deps")).expect("remove");
+        std::os::unix::fs::symlink(&outside, profile.join("deps")).expect("symlink");
+        assert_eq!(prune(root, &profile, &[&file]).status.code(), Some(0));
+        assert!(outside.join(format!("libfoo-{B}.rlib")).exists());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&profile, &link).expect("symlink");
+        assert_eq!(prune(root, &link, &[&file]).status.code(), Some(2));
+    }
+
     #[test]
     fn a_directory_that_is_no_profile_is_bad_usage() {
         let profile = target("usage");
