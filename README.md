@@ -23,7 +23,7 @@ It takes the place of `actions/checkout`, the toolchain's install or cache, and 
 cache. Saving stays with `actions/cache/save`, in the job that should save:
 
 ```yaml
-- uses: kaeawc/ci-setup@<commit> # the commit that the tag v1.2.3 points to
+- uses: tinkworks/ci-setup@<commit> # the commit that the tag v1.2.3 points to
   id: setup
 - run: cargo test --locked
 
@@ -59,7 +59,7 @@ Dependabot carries on from the tag.
 To see a tag's commit:
 
 ```bash
-gh api repos/kaeawc/ci-setup/commits/v1.2.3 --jq .sha
+gh api repos/tinkworks/ci-setup/commits/v1.2.3 --jq .sha
 ```
 
 | Input | Default | |
@@ -92,7 +92,7 @@ otherwise the newest.
 - A file counts with all that is in it, so a new description is a `partial` too. That costs main one more save. rust-cache
   reads the manifests instead, and leaves out the versions of your own crates.
 - An entry saved after a `partial` keeps the crates built before the change, so it grows until the toolchain changes: a
-  new profile took rust-build's from 171 to 292 MB ([run](https://github.com/kaeawc/ci-setup/actions/runs/49108123655),
+  new profile took rust-build's from 171 to 292 MB ([run](https://github.com/tinkworks/ci-setup/actions/runs/49108123655),
   2026-12-13). [`ci-setup prune`](#trimming-target-before-the-save) deletes those crates.
 - It takes two requests to GitHub's API, however many crates there are: one for `rust-toolchain.toml`, and one for the
   list of files, in which git's ids stand for what is in them. For 4,800 files with 660 `Cargo.toml` that list was 1.5 MB

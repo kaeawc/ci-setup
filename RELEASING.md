@@ -3,7 +3,7 @@
 Merging a pull request that raises `version` in `Cargo.toml` releases that version: binaries on GitHub, then
 the crate on crates.io. Nobody runs `cargo publish`, and no token is stored anywhere.
 
-This file and `.github/workflows/release.yml` are the same in every tool made from kaeawc/rust-build. Change them
+This file and `.github/workflows/release.yml` are the same in every tool made from tinkworks/rust-build. Change them
 there (`.claude/skills/new-tool/release/`) and copy them to all the tools, never in one tool alone.
 
 ## Who decides
