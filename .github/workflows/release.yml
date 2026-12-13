@@ -190,13 +190,16 @@ jobs:
       - if: env.PINNED != ''
         run: node scripts/pin.js check "$VERSION" . dist
       # A rerun after the release was made, but not filled, completes it. With a pinning commit the tag is created
-      # here, right before the release: a tag that exists already has to be on that commit.
+      # here, right before the release (and before an upload to a release that exists): a tag that exists already has to
+      # be on that commit.
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Assets only go to a release whose tag is on this run's commit.
+            scripts/tag-release.sh "$VERSION" "${PINNED:-$GITHUB_SHA}"
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           elif [[ -n "$PINNED" ]]; then
             scripts/tag-release.sh "$VERSION" "$PINNED"

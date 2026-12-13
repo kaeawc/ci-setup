@@ -1034,6 +1034,15 @@ fn pin(args: &[&str]) -> (bool, String, String) {
 }
 
 #[test]
+fn pin_usage_names_every_command() {
+    let (ok, _, usage) = pin(&["nope", "1.2.3"]);
+    assert!(!ok);
+    for command in ["render", "check", "tag", "same", "reuse"] {
+        assert!(usage.contains(command), "{usage}");
+    }
+}
+
+#[test]
 fn a_release_tag_needs_a_binary_json_that_pins_the_built_archives() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pin");
     let (dist, old) = (dir.join("dist"), dir.join("old.json"));
