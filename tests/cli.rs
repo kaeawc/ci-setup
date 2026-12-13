@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
-use fake::{CACHE_TOKEN, Job, Network, RUN, Ran, TOKEN};
+use fake::{CACHE_TOKEN, Job, Network, Ran, TOKEN};
 
 /// What `hashFiles()` gives for the repository's `rust-toolchain.toml`.
 const TOOLCHAIN_KEY: &str = "toolchain-Linux-X64-59fc0fdc20fe49ef0eb767dc8eefccf04f345fecf666401e0dd3b4784c0de17d";
@@ -235,21 +235,16 @@ fn a_lockfile_behind_a_symlink_counts_with_what_is_in_it() {
 #[test]
 fn a_refused_entry_gets_replaced() {
     let bad = || archive(&[Item::Symlink("target/tmp/x", "/etc")]);
-    let again = |run: &str| format!("{DEPS_KEY}-again-{run}");
+    let again = format!("{DEPS_KEY}-again");
     let job = Job::new("replaced");
     job.cache(DEPS_KEY, bad(), Network::Good);
     // The service never overwrites an entry, so saving under the same key would change nothing.
     job.run(&["--skip", "toolchain"]).expect(7, &[&format!("deps: failed: unpacking {DEPS_KEY}: it names target/tmp/x -> /etc")]);
     assert!(job.outputs().starts_with("deps=failed\n"), "{}", job.outputs());
-    assert_eq!(deps_key(&job), again(RUN));
-
-    // What replaces it can be bad too, and is replaced in turn.
-    job.cache(&again("1"), bad(), Network::Good);
-    job.run(&["--skip", "toolchain"]).expect(7, &[&format!("deps: failed: unpacking {}: ", again("1"))]);
-    assert_eq!(deps_key(&job), again(RUN));
-    job.cache(&again("2"), archive(&[Item::File("target/good", b"x")]), Network::Good);
+    assert_eq!(deps_key(&job), again);
+    job.cache(&again, archive(&[Item::File("target/good", b"x")]), Network::Good);
     let ran = job.run(&["--skip", "toolchain"]);
-    ran.expect(0, &[&format!("deps: hit: {}", again("2")), "in place of a refused one", "::warning title=ci-setup::unpacking"]);
+    ran.expect(0, &[&format!("deps: hit: {again}"), "in place of a refused one", "::warning title=ci-setup::unpacking"]);
     assert!(job.workspace.join("target/good").is_file() && !job.workspace.join("target/tmp").exists());
     assert!(job.outputs().contains("deps=hit\n"));
 
@@ -261,8 +256,30 @@ fn a_refused_entry_gets_replaced() {
 
     let job = Job::new("replaced");
     job.cache(TOOLCHAIN_KEY, b"not zstd".to_vec(), Network::Good);
-    job.cache(&format!("{TOOLCHAIN_KEY}-again-1"), toolchain(), Network::Good);
-    job.run(&["--skip", "deps"]).expect(0, &[&format!("toolchain: hit: {TOOLCHAIN_KEY}-again-1")]);
+    job.cache(&format!("{TOOLCHAIN_KEY}-again"), toolchain(), Network::Good);
+    job.run(&["--skip", "deps"]).expect(0, &[&format!("toolchain: hit: {TOOLCHAIN_KEY}-again")]);
+}
+
+/// Where the build itself makes what is refused, every save is refused. They must not fill the repository's caches.
+#[test]
+fn a_bad_entry_is_saved_once_more_at_most() {
+    let job = Job::new("bounded");
+    let mut saved = Vec::new();
+    for push in 0..5 {
+        let mut run = job.command(&["--skip", "toolchain", "--cache-failure", "warn"]);
+        let ran = Ran::new(run.env("GITHUB_RUN_ID", push.to_string()).output().expect("run ci-setup"));
+        let key = deps_key(&job);
+        // What actions/cache/save does in the README: nothing, when there is an entry under that key.
+        if !saved.contains(&key) {
+            job.cache(&key, archive(&[Item::Symlink("target/debug/build/x/out/lib", "/usr/lib")]), Network::Good);
+            saved.push(key);
+        }
+        if push > 1 {
+            ran.expect(0, &["::warning title=ci-setup::no deps cache: unpacking", "it names target/debug/build/x/out/lib -> /usr/lib"]);
+            ran.expect(0, &[&format!("{DEPS_KEY} was refused too, and no third is saved")]);
+        }
+    }
+    assert_eq!(saved, [DEPS_KEY.to_owned(), format!("{DEPS_KEY}-again")]);
 }
 
 #[test]
@@ -287,7 +304,14 @@ fn goes_on_without_its_caches_when_told_to() {
     job.server.lock().expect("lock").service_down = false;
 
     // The API is down, or the token has no requests left: there isn't even a key.
-    for refusal in [(500, "X-A: b"), (403, "X-RateLimit-Remaining: 0")] {
+    for refusal in [
+        (500, "X-A: b", ""),
+        (403, "X-RateLimit-Remaining: 0", ""),
+        // Too many requests at once, by GitHub's secondary limit: the hour's are not used up.
+        (403, "X-RateLimit-Remaining: 4000\r\nRetry-After: 60", ""),
+        (403, "X-RateLimit-Remaining: 4000", r#"{"message":"You have exceeded a secondary rate limit."}"#),
+        (429, "X-A: b", ""),
+    ] {
         job.server.lock().expect("lock").api_refuses = Some(refusal);
         let outputs = went_on(&[&said("toolchain", "rust-toolchain.toml at"), &said("deps", "")]);
         assert!(outputs.contains("toolchain-key=\n") && outputs.contains("deps-key=\n"), "{outputs}");
@@ -295,7 +319,8 @@ fn goes_on_without_its_caches_when_told_to() {
         fs::remove_file(job.dir.join("output")).expect("remove");
     }
     // The token may not read the repository: that is no outage.
-    job.server.lock().expect("lock").api_refuses = Some((403, "X-A: b"));
+    job.server.lock().expect("lock").api_refuses =
+        Some((403, "X-RateLimit-Remaining: 4000", r#"{"message":"Resource not accessible by integration"}"#));
     warn(&[]).expect(4, &["the server answered 403"]);
     job.server.lock().expect("lock").api_refuses = None;
 
@@ -321,6 +346,22 @@ fn an_archive_gives_the_runner_no_commands() {
     let ran = job.run(&["--skip", "toolchain", "--cache-failure", "warn"]);
     ran.expect(0, &["it names ../x ::stop-commands::%0A, outside", "it names ../x ::stop-commands::%250A, outside"]);
     assert!(!ran.said.contains("\n::stop"), "{}", ran.said);
+
+    // The runner obeys this form anywhere in a line: in an archive, in the cache service's answer, and in what
+    // rustup says about the repository's toolchain file.
+    let job = Job::new("commands");
+    job.cache(DEPS_KEY, archive(&[Item::File("../##[stop-commands]x", b"x")]), Network::Good);
+    let refused = job.run(&["--skip", "toolchain", "--cache-failure", "warn"]);
+    refused.expect(0, &["deps: failed: ", "::warning title=ci-setup::no deps cache: ", "it names ../## [stop-commands]x, outside"]);
+    let job = Job::new("commands");
+    let key = format!("{OLD_DEPS_KEY}##[stop-commands]x");
+    job.cache(&key, archive(&[Item::File("target/x", b"x")]), Network::Good);
+    job.program("rustup", "echo \"invalid channel name '##[stop-commands]x'\" >&2; exit 1");
+    let answered = job.run(&[]);
+    answered.expect(8, &[&format!("deps: partial hit: {OLD_DEPS_KEY}## [stop-commands]x"), "invalid channel name '## [stop-commands]x'"]);
+    for ran in [refused, answered] {
+        assert!(!ran.said.contains("##["), "{}", ran.said);
+    }
 }
 
 #[test]

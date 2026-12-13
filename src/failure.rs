@@ -42,10 +42,8 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    /// Keeps `what` on one line: it can name a path from an archive, and the runner obeys a line that starts
-    /// with `::`.
     pub(crate) fn new(kind: Kind, what: impl fmt::Display) -> Self {
-        Self { kind, what: what.to_string().replace(char::is_control, " ") }
+        Self { kind, what: what.to_string() }
     }
 }
 

@@ -1,7 +1,7 @@
 //! The questions asked of GitHub: what the files are at a commit, and where a cache entry is.
 
 use serde_json::{Value, json};
-use ureq::Agent;
+use ureq::{Agent, Body, http::Response};
 
 use crate::download::{Miss, refused, transport, with_retries};
 use crate::failure::{Failure, Kind};
@@ -71,9 +71,7 @@ impl Repo<'_> {
             let read = get.call().map_err(|e| transport(&e)).and_then(|mut res| match res.status().as_u16() {
                 200 => res.body_mut().with_config().limit(MOST).read_to_vec().map_err(|e| transport(&e)),
                 404 => Err(Miss::Final("it isn't there, or the token can't read it".to_owned())),
-                403 if res.headers().get("x-ratelimit-remaining").is_some_and(|left| left == "0") => {
-                    Err(Miss::Retry("the token's requests for this hour are used up".to_owned()))
-                }
+                403 if limited(&mut res) => Err(Miss::Retry("the server answered 403: too many requests".to_owned())),
                 status => Err(refused(status)),
             });
             // GitHub's trouble, not the commit's.
@@ -82,6 +80,15 @@ impl Repo<'_> {
         });
         read.map_err(|why| Failure::new(kind, format!("{what} at {}: {why}", self.sha)))
     }
+}
+
+/// Whether a 403 is one of GitHub's limits, for an hour's requests or for too many at once, and not a refusal. The
+/// second limit leaves requests for the hour, and may say so only in words.
+fn limited(res: &mut Response<Body>) -> bool {
+    let headers = res.headers();
+    headers.get("x-ratelimit-remaining").is_some_and(|left| left == "0")
+        || headers.contains_key("retry-after")
+        || res.body_mut().with_config().limit(MOST).read_to_string().is_ok_and(|why| why.to_ascii_lowercase().contains("rate limit"))
 }
 
 /// GitHub's cache service, version 2, as `actions/cache` speaks to it.

@@ -31,6 +31,9 @@ unreachable_pub = "warn"
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 dbg_macro = "deny"
+# `src/say.rs` prints, and breaks the commands that the runner would obey.
+print_stderr = "warn"
+print_stdout = "warn"
 todo = "warn"
 unwrap_used = "warn"
 allow_attributes_without_reason = "deny"

@@ -7,6 +7,7 @@ mod gitdir;
 mod github;
 mod place;
 mod plan;
+mod say;
 mod unpack;
 
 use std::env;
@@ -142,7 +143,7 @@ fn run(cli: &Cli, start: Instant) -> Result<(), Kind> {
         Ok((runner, sha, wants))
     };
     let (runner, sha, wants) = prepare().map_err(|f: Failure| {
-        eprintln!("ci-setup: {f}");
+        say::log(&f.to_string());
         f.kind
     })?;
     let code = Code {
@@ -155,7 +156,7 @@ fn run(cli: &Cli, start: Instant) -> Result<(), Kind> {
         limits: Limits::from(start),
     };
     ready(&runner, &code, &wants, cli.cache_failure, start)?;
-    eprintln!("ci-setup: ready ({:.2} s)", start.elapsed().as_secs_f64());
+    say::log(&format!("ready ({:.2} s)", start.elapsed().as_secs_f64()));
     Ok(())
 }
 
@@ -198,7 +199,7 @@ fn ready(runner: &Runner, code: &Code<'_>, wants: &[Want<'_>], cache_failure: Ca
             };
             let go_on = cache_failure == CacheFailure::Warn && restored.is_err_and(Kind::leaves_a_miss);
             if go_on {
-                warn(&format!("no {} cache: {why}", want.part.name()));
+                say::warn(&format!("no {} cache: {why}", want.part.name()));
             } else {
                 result = result.and(restored.map(drop));
             }
@@ -218,11 +219,11 @@ fn report<T>(part: &str, start: Instant, result: Result<(T, String), Failure>) -
     let seconds = start.elapsed().as_secs_f64();
     match result {
         Ok((value, note)) => {
-            eprintln!("ci-setup: {part}: {note} ({seconds:.2} s)");
+            say::log(&format!("{part}: {note} ({seconds:.2} s)"));
             Ok(value)
         }
         Err(f) => {
-            eprintln!("ci-setup: {part}: failed: {f} ({seconds:.2} s)");
+            say::log(&format!("{part}: failed: {f} ({seconds:.2} s)"));
             Err(f.kind)
         }
     }
@@ -230,11 +231,6 @@ fn report<T>(part: &str, start: Instant, result: Result<(T, String), Failure>) -
 
 fn join<T>(job: ScopedJoinHandle<'_, T>) -> T {
     job.join().unwrap_or_else(|panic| resume_unwind(panic))
-}
-
-/// Shows a warning on the run's page, where a green job's log would not be read.
-fn warn(what: &str) {
-    println!("::warning title=ci-setup::{}", what.replace('%', "%25"));
 }
 
 /// Reads the files a key is made of, and makes the key.
@@ -249,7 +245,7 @@ fn lookup(repo: &Repo<'_>, want: &Want<'_>, toolchain_file: &(impl Fn() -> Resul
             });
             let (toolchain, inputs) = (toolchain?, inputs?);
             if inputs.only_top {
-                eprintln!("ci-setup: deps: GitHub can't list this many files: only the top Cargo.toml and .cargo count in the key");
+                say::log("deps: GitHub can't list this many files: only the top Cargo.toml and .cargo count in the key");
             }
             Ok(plan::deps_lookup(&want.prefix, &lines, &toolchain, &inputs.lockfile, &inputs.manifests))
         }
@@ -275,11 +271,18 @@ fn restore(runner: &Runner, want: &Want<'_>, lookup: &mut Lookup) -> Result<(Out
         Err(f) => return Err(f),
     };
 
-    // An entry is never overwritten, so a bad one stays. What replaced it has a key of its own.
-    *lookup = lookup.replacement(&var("GITHUB_RUN_ID").unwrap_or_default());
-    let Ok(Some(found)) = cache.find(lookup) else { return Err(refused) };
-    let megabytes = unpack(runner, want, &agent, &found)?;
-    warn(&format!("{refused}. Another entry replaces it, but every run still downloads this one first: delete it"));
+    // An entry is never overwritten, so a bad one stays. What replaces it has a key of its own.
+    let first = found.key;
+    *lookup = lookup.replacement();
+    let Some(found) = cache.find(lookup).ok().flatten().filter(|found| exact(found, lookup)) else { return Err(refused) };
+    let megabytes = unpack(runner, want, &agent, &found).map_err(|f| {
+        if !f.kind.blames_the_entry() {
+            return f;
+        }
+        let advice = "delete both once the job no longer saves what is refused";
+        Failure::new(f.kind, format!("{f}. {first} was refused too, and no third is saved: {advice}"))
+    })?;
+    say::warn(&format!("{refused}. Another entry replaces it, but every run still downloads this one first: delete it"));
     Ok((Outcome::Hit, format!("hit: {}, {megabytes} MB, in place of a refused one: {refused}", found.key)))
 }
 

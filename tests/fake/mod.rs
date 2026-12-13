@@ -25,8 +25,6 @@ const TARGET: &str = if cfg!(target_os = "macos") {
     "x86_64-unknown-linux-musl"
 };
 
-/// `GITHUB_RUN_ID`.
-pub(crate) const RUN: &str = "4711";
 pub(crate) const TOOLCHAIN_FILE: &str = "[toolchain]\nchannel = \"1.99.1\"\n";
 pub(crate) const TOKEN: &str = "ghs_code-token";
 pub(crate) const CACHE_TOKEN: &str = "cache-token";
@@ -53,8 +51,8 @@ pub(crate) struct Server {
     files: BTreeMap<String, Vec<u8>>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) service_down: bool,
-    /// What the API answers instead of a file or the list of files, if anything: a status, and a header.
-    pub(crate) api_refuses: Option<(u16, &'static str)>,
+    /// What the API answers instead of a file or the list of files, if anything: a status, a header and a body.
+    pub(crate) api_refuses: Option<(u16, &'static str, &'static str)>,
     /// The repository is too large for the API to list whole.
     pub(crate) large: bool,
     /// The questions asked of the API, without the repository's name.
@@ -224,7 +222,6 @@ impl Job {
             .env("GITHUB_REPOSITORY", "owner/app")
             .env("GITHUB_SHA", &self.sha)
             .env("GITHUB_JOB", "test")
-            .env("GITHUB_RUN_ID", RUN)
             .env("GITHUB_OUTPUT", self.dir.join("output"))
             .env("RUNNER_OS", "Linux")
             .env("RUNNER_ARCH", "X64")
@@ -290,8 +287,8 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
     let (status, range, reply, send) = if let Some(asked) = path.strip_prefix("/api/repos/owner/app/") {
         assert_eq!(bearer, format!("Bearer {TOKEN}"));
         server.api_asked.push(asked.to_owned());
-        if let Some((status, header)) = server.api_refuses {
-            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n{header}\r\nConnection: close\r\n\r\n");
+        if let Some((status, header, body)) = server.api_refuses {
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{header}\r\nConnection: close\r\n\r\n{body}", body.len());
             let _ = (&stream).write_all(head.as_bytes());
             return;
         }

@@ -36,11 +36,10 @@ pub(crate) struct Lookup {
 }
 
 impl Lookup {
-    /// What to ask for, and to save under, once the entry under `key` was refused. The service never
-    /// overwrites an entry, so each run that replaces it needs a key of its own.
-    pub(crate) fn replacement(&self, run: &str) -> Self {
-        let prefix = format!("{}-again-", self.key);
-        Self { key: format!("{prefix}{run}"), fallbacks: vec![prefix], version: self.version.clone() }
+    /// What to ask for, and to save under, once the entry under `key` was refused: the service never overwrites
+    /// an entry. Always the same key, so that a job whose every entry is refused saves two, not one for each run.
+    pub(crate) fn replacement(&self) -> Self {
+        Self { key: format!("{}-again", self.key), fallbacks: Vec::new(), version: self.version.clone() }
     }
 }
 

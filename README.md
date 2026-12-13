@@ -79,6 +79,8 @@ otherwise the newest.
   list of files, in which git's ids stand for what is in them. For 4,800 files with 660 `Cargo.toml` that list was 1.5 MB
   and took 0.9 s, against 0.5 s for `Cargo.lock` alone (rust-lang/cargo, median of 3, `curl` on an Apple M3 Max,
   2026-12-13). The code and the toolchain don't wait for it.
+- A `Cargo.toml`, `.cargo` or `.cargo/config.toml` that is a symlink counts by where it leads, not by what is in the
+  file there. `Cargo.lock` is followed.
 - GitHub lists no more than 100,000 files or 7 MB. For a larger repository a third request gets the top directory, and
   only its `Cargo.toml` and `.cargo` count. The log says so.
 - Variables such as `RUSTFLAGS` or `CARGO_PROFILE_DEV_DEBUG` don't count, as they do for rust-cache. They are set in the
@@ -99,9 +101,12 @@ that leads elsewhere is refused. A path that reaches the workspace's `.git`, als
 there would run.
 
 GitHub never overwrites an entry, so a refused one stays, and saving under its key does nothing. After a refusal the
-`-key` output is therefore a new one, which ends in `-again-` and the run's id, and later runs look for such an entry
-when they refuse the first. They download the bad one again each time, and warn, until someone deletes it:
-`gh cache delete <key>`.
+`-key` output is therefore a new one, which ends in `-again`, and later runs look for that entry when they refuse the
+first. They download the bad one again each time, and warn, until someone deletes it: `gh cache delete <key>`.
+
+That happens once. If the second entry is refused too, the job itself makes what is refused, such as a build script's
+link to `/usr/lib` in `target`, and a third would be no better: nothing more is saved for this key, and every run warns
+and goes on without it. Remove the link before the save, as with `target/tmp` above, and delete both entries.
 
 A git command that makes no progress for two minutes is stopped, and a fetch then gets another try, up to three in all.
 After 30 minutes all of git is stopped.
