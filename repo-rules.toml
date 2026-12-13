@@ -1,0 +1,33 @@
+# This repository's own rules, checked without compiling anything by https://github.com/kaeawc/repo-rules.
+
+[[agree]]
+id = "msrv"
+why = "clippy must lint for the Rust version we promise"
+at = [
+    { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = "clippy.toml", pattern = '^msrv = "(.+)"' },
+]
+
+[[agree]]
+id = "toolchain-path"
+why = "an entry is found only under the path it was saved with, so the README must name the real default"
+at = [
+    { file = "action.yml", pattern = '^    default: (~/\.rustup/\S+)$' },
+    { file = "README.md", pattern = '^\| `toolchain-path` \| `([^`]+)`' },
+]
+
+[[agree]]
+id = "deps-prefix"
+why = "the README and the action must name the same default cache key"
+at = [
+    { file = "action.yml", pattern = 'Empty means (deps-[A-Z-]+-)\.' },
+    { file = "README.md", pattern = '^\| `deps-prefix` \| `([^`]+)`' },
+]
+
+[[agree]]
+id = "toolchain-prefix"
+why = "the README and the action must name the same default cache key"
+at = [
+    { file = "action.yml", pattern = 'Empty means (toolchain-[A-Z-]+-)\.' },
+    { file = "README.md", pattern = '^\| `toolchain-prefix` \| `([^`]+)`' },
+]

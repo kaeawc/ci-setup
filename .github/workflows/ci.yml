@@ -74,16 +74,37 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.ref }}
+          fetch-depth: 0 # release-plan needs every tag when the version changed
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
-      - name: Install actionlint
+      - name: Install actionlint, lock-rules, release-plan and repo-rules
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
-            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --quiet
-          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$HOME/.cargo/bin" actionlint
+          while read -r tool sha256 release; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tool.tar.gz" "https://github.com/$release"
+            echo "$sha256  $RUNNER_TEMP/$tool.tar.gz" | sha256sum --check --quiet
+            tar -xzf "$RUNNER_TEMP/$tool.tar.gz" -C "$HOME/.cargo/bin" "$tool"
+          done <<'EOF'
+          actionlint 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          lock-rules 59bcd9147d656b94e4901a709a0b7e7246ac399e77606f86e5bb72d46e6f615e kaeawc/lock-rules/releases/download/v0.4.0/lock-rules-x86_64-unknown-linux-musl-v0.4.0.tar.gz
+          release-plan 9eaf91dbee7eab8a372df5dcb2712b0709ad530aa943b953a1c7032443326536 kaeawc/release-plan/releases/download/v0.2.1/release-plan-x86_64-unknown-linux-musl-v0.2.1.tar.gz
+          repo-rules 42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475 kaeawc/repo-rules/releases/download/v0.2.0/repo-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+          EOF
+      - run: repo-rules check
       - run: cargo deny --locked check
+      # Shows the change, and fails on a changed checksum, which cargo-deny doesn't look for. Duplicates and sources
+      # are cargo-deny's to judge.
+      - if: github.event_name == 'pull_request'
+        run: lock-rules --base HEAD^1 --warn duplicate --warn source --github
+      # Merging a version change publishes it, so say so before the merge.
+      - if: github.event_name == 'pull_request'
+        run: |
+          plan=$(release-plan pr --branch "$HEAD_REF" --base HEAD^1 --build-path .github/workflows/release.yml)
+          echo "$plan"
+          why=$(sed -n 's/^why=merging this releases: //p' <<<"$plan")
+          if [[ -n "$why" ]]; then echo "::notice title=Merging this releases::$why"; fi
+        env:
+          HEAD_REF: ${{ github.head_ref }}
       - run: cargo shear
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows action.yml
