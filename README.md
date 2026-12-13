@@ -71,9 +71,11 @@ has the key and version the defaults ask for.
 
 An archive is unpacked beside its place and moved there once all of it has been read and its checksum holds, so a
 cut or corrupt one leaves nothing. It may write only to the paths it was saved for: an entry, a hard link or a symlink
-that leads elsewhere is refused. A path that reaches the workspace's `.git` is bad usage: a hook saved there would run.
+that leads elsewhere is refused. A path that reaches the workspace's `.git`, also through a symlink, is bad usage: a hook saved
+there would run.
 
-A git command that isn't done after two minutes is stopped. The fetch gets three tries.
+A git command that makes no progress for two minutes is stopped, and a fetch then gets another try, up to three in all.
+After 30 minutes all of git is stopped.
 
 The token reaches git through its environment. It is not printed, not written to `.git/config` and not in a command's
 arguments, so a later step that pushes needs its own.

@@ -3,6 +3,7 @@
 mod code;
 mod download;
 mod failure;
+mod gitdir;
 mod github;
 mod place;
 mod plan;
@@ -20,7 +21,7 @@ use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 
-use code::Code;
+use code::{Code, Limits};
 use download::Download;
 use failure::{Failure, Kind};
 use github::{Cache, Repo};
@@ -138,6 +139,7 @@ fn run(cli: &Cli, start: Instant) -> Result<(), u8> {
         depth: cli.fetch_depth,
         token: runner.token.as_deref(),
         workspace: &runner.workspace,
+        limits: Limits::from(start),
     };
     ready(&runner, &code, &wants, start)?;
     eprintln!("ci-setup: ready ({:.2} s)", start.elapsed().as_secs_f64());
@@ -259,6 +261,8 @@ fn restore(runner: &Runner, want: &Want<'_>, lookup: &Lookup) -> Result<(Outcome
             return damaged(format!("{} has no bin/rustc", bad.file_name().unwrap_or_default().display()));
         }
     }
+    // Again: the commit that was checked out meanwhile can have brought a symlink to .git.
+    want.places.avoid(&gitdir::dirs(&runner.workspace), gitdir::real).map_err(|why| Failure::new(Kind::Outside, why))?;
     stage.commit()?;
 
     let megabytes = total.div_ceil(1_000_000);
@@ -324,6 +328,7 @@ impl<'a> Want<'a> {
             }
         };
         let places = Places::parse(&lines, &runner.home, &runner.workspace).map_err(usage)?;
+        places.avoid(&gitdir::dirs(&runner.workspace), gitdir::real).map_err(usage)?;
         Ok(Self { part, prefix, path, places })
     }
 }

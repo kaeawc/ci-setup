@@ -35,6 +35,18 @@ impl Places {
         Ok(Self { places, workspace })
     }
 
+    /// Refuses places that reach one of git's directories, `git`, once `real` has followed the symlinks that
+    /// lead to them. `parse` judges only the text.
+    pub(crate) fn avoid(&self, git: &[PathBuf], real: impl Fn(&Path) -> PathBuf) -> Result<(), String> {
+        for Place { parent, name, any_ending } in &self.places {
+            let place = Place { parent: real(parent), name: name.clone(), any_ending: *any_ending };
+            if let Some(dir) = git.iter().find(|dir| place.touches(dir)) {
+                return Err(format!("{}: reaches {}, which belongs to git alone", parent.join(name).display(), dir.display()));
+            }
+        }
+        Ok(())
+    }
+
     /// Where the entry `name` goes, or `None` if that is outside every place.
     pub(crate) fn locate(&self, name: &Path) -> Option<Spot> {
         let path = normal(&self.workspace.join(name));
@@ -193,7 +205,7 @@ mod tests {
     fn never_reaches_the_workspaces_git() {
         for workspace in ["/home/runner/work/app/app", "/home/runner/work/app/./app/"] {
             let parse = |line| Places::parse(&[line], Path::new("/home/runner"), Path::new(workspace)).map(drop);
-            for bad in ["~/wo*", "~/work/app/a*", "~/WORK/*a", "~/Wo*", ".*", ".g*", ".git", ".GIT", ".git/hooks", ".git/ho*", "../ap*"] {
+            for bad in ["~/wo*", "~/work/app/a*", "~/WORK/a*", "~/Wo*", ".*", ".g*", ".git", ".GIT", ".git/hooks", ".git/ho*", "../ap*"] {
                 assert!(parse(bad).is_err(), "{bad} {workspace}");
             }
             for ok in [".gith*", ".github", "~/work/app/app2*", "vendor/x/.git", "~/works"] {

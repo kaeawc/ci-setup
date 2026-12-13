@@ -256,6 +256,42 @@ fn an_archive_never_brings_a_hook() {
 }
 
 #[test]
+fn a_symlink_to_git_is_seen_through() {
+    let hook = |name| archive(&[Item::File(name, b"#!/bin/sh\n")]);
+    for git_is_there in [true, false] {
+        let job = Job::new("seen");
+        fs::create_dir_all(&job.workspace).expect("mkdir");
+        if git_is_there {
+            fs::create_dir_all(job.workspace.join(".git/hooks")).expect("mkdir");
+        }
+        symlink(".git", job.workspace.join("x")).expect("link");
+        job.cache(DEPS_KEY, hook("x/hooks/post-checkout"), Network::Good);
+        job.run(&["--skip", "toolchain", "--deps-path", "x/hooks"]).expect(2, &["x/hooks: reaches", "belongs to git alone"]);
+        assert!(!job.workspace.join(".git/hooks/post-checkout").exists());
+    }
+
+    // The symlink comes with the code, while the archive is on its way.
+    let job = Job::new("seen");
+    let sha = job.commit_link("x", ".git");
+    job.cache(DEPS_KEY, hook("x/hooks/post-checkout"), Network::Good);
+    job.server.lock().expect("lock").waits_for = Some(job.workspace.join("x/HEAD"));
+    let ran = job.run(&["--skip", "toolchain", "--deps-path", "x/hooks", "--sha", &sha]);
+    ran.expect(7, &["deps: failed:", "belongs to git alone"]);
+    assert!(!job.workspace.join(".git/hooks/post-checkout").exists());
+}
+
+#[test]
+fn a_worktrees_git_directory_is_gits_too() {
+    for path in ["~/main/.git/hooks", "~/main/.git/worktrees/app", "~/ma*"] {
+        let job = Job::new("worktree");
+        job.worktree("main");
+        job.cache(DEPS_KEY, archive(&[Item::File("../../../main/.git/hooks/post-checkout", b"x")]), Network::Good);
+        job.run(&["--skip", "toolchain", "--deps-path", path]).expect(2, &["reaches", "belongs to git alone"]);
+        assert!(!job.home.join("main/.git/hooks/post-checkout").exists(), "{path}");
+    }
+}
+
+#[test]
 fn an_archive_stays_in_its_places() {
     let cases: [(&str, &[Item<'_>]); 8] = [
         ("a hook", &[Item::File(".git/hooks/post-checkout", b"x")]),

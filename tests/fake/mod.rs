@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
@@ -49,6 +50,8 @@ pub(crate) struct Server {
     pub(crate) files: BTreeMap<String, Vec<u8>>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) service_down: bool,
+    /// No archive is sent before this exists.
+    pub(crate) waits_for: Option<PathBuf>,
     /// The bodies of the questions asked of the cache service.
     pub(crate) asked: Vec<Value>,
     served: BTreeMap<String, u32>,
@@ -75,6 +78,12 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).expect("UTF-8").trim().to_owned()
 }
 
+/// What the API answers for the files the keys are made of.
+fn key_files(sha: &str) -> [(String, Vec<u8>); 2] {
+    let files = [("rust-toolchain.toml", TOOLCHAIN_FILE), ("Cargo.lock", "lock 1")];
+    files.map(|(name, text)| (format!("{name}?ref={sha}"), text.as_bytes().to_vec()))
+}
+
 fn commit_all(repo: &Path) -> String {
     git(repo, &["add", "."]);
     git(repo, &["commit", "--quiet", "--message=one"]);
@@ -98,8 +107,7 @@ impl Job {
         let sha = commit_all(&repo);
 
         let server = Arc::new(Mutex::new(Server::default()));
-        let files = [("rust-toolchain.toml", TOOLCHAIN_FILE), ("Cargo.lock", "lock 1")];
-        server.lock().expect("lock").files = files.map(|(name, text)| (format!("{name}?ref={sha}"), text.as_bytes().to_vec())).into();
+        server.lock().expect("lock").files = key_files(&sha).into();
         let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let (shared, at) = (Arc::clone(&server), url.clone());
@@ -127,6 +135,24 @@ impl Job {
         let repo = self.dir.join("server/owner/app");
         fs::write(repo.join(name), text).expect("write");
         commit_all(&repo)
+    }
+
+    /// The same with a symlink.
+    pub(crate) fn commit_link(&self, name: &str, target: &str) -> String {
+        let repo = self.dir.join("server/owner/app");
+        symlink(target, repo.join(name)).expect("link");
+        let sha = commit_all(&repo);
+        self.server.lock().expect("lock").files.extend(key_files(&sha));
+        sha
+    }
+
+    /// Makes the workspace a worktree of a repository in the home.
+    pub(crate) fn worktree(&self, name: &str) {
+        let main = self.home.join(name);
+        fs::create_dir_all(&main).and_then(|()| fs::write(main.join("file"), "")).expect("write");
+        git(&main, &["init", "--quiet"]);
+        commit_all(&main);
+        git(&main, &["worktree", "add", "--quiet", "--detach", self.workspace.to_str().expect("UTF-8")]);
     }
 
     /// Adds a cache entry.
@@ -265,6 +291,10 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
     } else {
         // An archive's URL needs no token: its signature is in it.
         assert_eq!(bearer, "");
+        while server.waits_for.as_ref().is_some_and(|path| !path.exists()) {
+            #[expect(clippy::disallowed_methods, reason = "a file says nothing when it appears")]
+            thread::sleep(Duration::from_millis(5));
+        }
         part(&mut server, path, &header("range").expect("a range"))
     };
     drop(server);
