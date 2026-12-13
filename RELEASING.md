@@ -28,13 +28,19 @@ The owner decides everything else: a crate's first publish, secrets, repository 
    each, and crates.io shows the version.
 
 Before anything is published, the run repeats CI at the merged commit and builds the crate from its package.
+Then, in this order: the `pin` job commits the archives' checksums to `binary.json` on `main`; the `release` job
+checks that commit pins this version, and creates the GitHub release, which puts the plain `v<version>` tag on it;
+then crates.io. The tag is never on the merged commit itself, because the archives are built from that one, and
+their checksums can't be in the commit they come from. It is on the commit after, so whoever pins `@v<version>`, or
+its commit, runs that release's binary, and Dependabot's update to the next release does the same.
 
 ## When a release fails
 
 Rerun only the failed jobs of the same run, within 30 days: `gh run rerun <run id> --failed`. Never rerun all of
 them: once the tag exists, that run skips crates.io.
 
-- **No tag yet:** nothing is out. If a rerun doesn't help, fix the code with a pull request that also raises the
+- **No tag yet:** nothing is out, except perhaps the pinning commit on `main` if `pin` was done: `binary.json` then
+  names archives that don't exist yet, until a rerun creates them. If a rerun doesn't help, fix the code with a pull request that also raises the
   version, or revert the version change to give up. Don't leave it: until then, any merge that touches
   `Cargo.toml` or `release.yml`, even a dependency update, releases the version.
 - **Tagged, but not on crates.io:** the rerun publishes it, and does nothing if it is already there.
@@ -47,6 +53,8 @@ Once, by the owner:
 
 1. Before the release files are merged: on GitHub, protect `main` and tags with the same rules as the other
    tools, and add an environment called `crates-io` that only `main` can use.
+   For a tool with an action, let the release workflow push `binary.json` to `main` past the pull request rule: add
+   the GitHub Actions app as a bypass actor of that ruleset (the tag ruleset stays: it allows the create).
 2. Merge them with version 0.1.0. The run makes the GitHub release, and only warns about crates.io: trusted publishing can't
    create a crate.
 3. Publish that commit by hand, with a crates.io token that can only publish new crates and expires in a day.

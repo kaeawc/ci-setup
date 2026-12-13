@@ -23,6 +23,7 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `action.yml`, `index.js`, `binary.json`: the action, its launcher, and the release it pins.
 - `tests/cli.rs`, `tests/fake/`: the built binary and the action against a fake GitHub on this machine. Needs git
   and node.
+- `scripts/pin-binary.sh`, `scripts/pin.js`: the release run's commit of `binary.json`, and the check on it.
 - `scripts/bench.py`: times it against the same work one after another, from a server on this machine.
 - `.github/workflows/try.yml`: by hand, the same against GitHub's own cache service.
 
@@ -62,8 +63,10 @@ check to require.
 Merging a version change publishes it. Do it without asking once the version is ready and has proven its value:
 [RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes.
 
-Here a release takes a second pull request, because the action can only pin a release that exists: put the version and
-the three SHA-256s from the release's `.sha256` files in `binary.json`. Users pin that commit.
+Here the release run also commits the version and the three SHA-256s to `binary.json` on `main` (`scripts/pin-binary.sh`),
+and only then puts the `v<version>` tag on that commit: users pin the tag's commit, and Dependabot's update runs that
+release. No second pull request, and no tag ever moves. `scripts/pin.js check` fails the run if the commit to tag
+doesn't pin the version with all three checksums.
 
 ## Main is red
 

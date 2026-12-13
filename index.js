@@ -44,7 +44,7 @@ async function install() {
   return join(dir, "ci-setup");
 }
 
-/** A release's binary is pinned one commit after its tag, so the tag's own commit still runs the one before. */
+/** Between a release's merge and the commit that pins its binary, this commit still runs the one before. */
 function warnBeforeThePin() {
   const manifest = join(__dirname, "Cargo.toml");
   const version = existsSync(manifest) && /^version = "(.+)"$/m.exec(readFileSync(manifest, "utf8"))?.[1];

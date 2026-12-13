@@ -903,3 +903,42 @@ mod prune {
         }
     }
 }
+
+/// `node scripts/pin.js`, which the release workflow runs on the commit its tag is put on.
+fn pin(args: &[&str]) -> (bool, String) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/pin.js");
+    let out = Command::new("node").arg(script).args(args).output().expect("node");
+    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn a_release_tag_needs_a_binary_json_that_pins_its_version() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pin");
+    let (dist, old) = (dir.join("dist"), dir.join("old.json"));
+    fs::create_dir_all(&dist).expect("create");
+    let targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"];
+    for (n, target) in targets.iter().enumerate() {
+        let name = format!("ci-setup-{target}-v1.2.3.tar.gz");
+        fs::write(dist.join(format!("{name}.sha256")), format!("{}  {name}\n", n.to_string().repeat(64))).expect("write");
+    }
+    fs::write(&old, r#"{"releases": "https://example.invalid", "version": "1.2.2", "sha256": {}}"#).expect("write");
+    let (dist, old) = (dist.to_str().expect("utf8"), old.to_str().expect("utf8"));
+
+    // The rendered file is the one a tag may name.
+    let rendered = Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/pin.js"))
+        .args(["render", "1.2.3", dist, old])
+        .output()
+        .expect("node");
+    assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
+    fs::write(dir.join("binary.json"), &rendered.stdout).expect("write");
+    let here = dir.to_str().expect("utf8");
+    assert_eq!(pin(&["check", "1.2.3", here]), (true, String::new()));
+
+    // Not the commit before the pin: the old version, or no checksum.
+    assert!(pin(&["check", "1.2.4", here]).1.contains("pins 1.2.3, not 1.2.4"));
+    fs::write(dir.join("binary.json"), r#"{"version": "1.2.3", "sha256": {"x86_64-unknown-linux-musl": ""}}"#).expect("write");
+    assert!(pin(&["check", "1.2.3", here]).1.contains("no SHA-256 for x86_64-unknown-linux-musl"));
+    // And no render without all three archives of that version.
+    assert!(pin(&["render", "1.2.4", dist, old]).1.contains("has no ci-setup-x86_64-unknown-linux-musl-v1.2.4"));
+}
