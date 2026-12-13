@@ -4,16 +4,19 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 
 ## Map
 
-- `src/plan.rs`: cache keys, versions and byte ranges. No I/O. The key and version formulas are GitHub's and
-  `actions/cache`'s: change one and every saved entry becomes a miss.
+- `src/plan.rs`: cache keys, versions and byte ranges. No I/O. The version and the toolchain's key are
+  `actions/cache`'s and GitHub's: change one and every saved entry becomes a miss. The dependencies' key is our own:
+  change what it covers and every entry is a `partial` once, as long as it starts the same.
 - `src/place.rs`: where an archive may write. No I/O. Nothing outside the job's paths: this must not break.
 - `src/download.rs`: one file as a stream, in parallel ranges, with retries.
 - `src/unpack.rs`: tar.zst into a staging directory beside its place, then a rename. Nothing is visible under its
   real name before the last byte is checked.
-- `src/github.rs`: a file at a commit, and a cache entry's signed URL. That URL is a credential: never print it.
+- `src/github.rs`: a file and the list of files at a commit, and a cache entry's signed URL. That URL is a credential:
+  never print it.
 - `src/code.rs`: git. The token is only in git's environment.
 - `src/gitdir.rs`: where `.git` really is, through symlinks and for a worktree. No archive may write there.
 - `src/failure.rs`: the exit codes.
+- `src/say.rs`: all that is printed. It breaks the commands the runner would obey, so nothing prints past it.
 - `src/main.rs`: options, the runner's environment, the parts side by side, rustup after a miss, outputs.
 - `action.yml`, `index.js`, `binary.json`: the action, its launcher, and the release it pins.
 - `tests/cli.rs`, `tests/fake/`: the built binary and the action against a fake GitHub on this machine. Needs git
@@ -22,7 +25,9 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `.github/workflows/try.yml`: by hand, the same against GitHub's own cache service.
 
 The exit codes are the interface. A miss is an answer and 0; everything else that isn't done is an error with its
-own code. Add a case to `tests/cli.rs` for each.
+own code. Add a case to `tests/cli.rs` for each. The action passes `--cache-failure warn`: then a cache's failure is a
+warning on the run's page and `failed` in the output, never silent. What is refused stays refused: no archive gets to
+write more because a job would otherwise lose its cache.
 
 ## Rules
 
@@ -34,6 +39,8 @@ own code. Add a case to `tests/cli.rs` for each.
 - No `unsafe`.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`, and never use the network.
+- `index.js` and `action.yml` on `main` run the last release's binary, and Dependabot moves some users to `main`: give
+  it an option only if the version in `binary.json` knows it.
 - A number in the README names the machine, the date and the command that reproduces it.
 
 ## Validate

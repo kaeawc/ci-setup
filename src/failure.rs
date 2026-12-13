@@ -9,9 +9,9 @@ pub(crate) enum Kind {
     Usage = 2,
     /// git could not fetch or check out the commit.
     Code = 3,
-    /// `rust-toolchain.toml` or `Cargo.lock` could not be read at the commit.
+    /// `rust-toolchain.toml` or `Cargo.lock` isn't at the commit, or the token can't read it.
     KeyFile = 4,
-    /// The cache service or the download failed. Not a miss: a miss is an answer.
+    /// GitHub's API, the cache service or a download failed. Not a miss: a miss is an answer.
     Cache = 5,
     /// An archive is cut short, corrupt or not what its key promises.
     Damaged = 6,
@@ -23,7 +23,19 @@ pub(crate) enum Kind {
     Disk = 9,
 }
 
-#[derive(Debug)]
+impl Kind {
+    /// Only a cache is missing, and nothing of it is on disk: the job can do what it does after a miss.
+    pub(crate) fn leaves_a_miss(self) -> bool {
+        matches!(self, Self::Cache) || self.blames_the_entry()
+    }
+
+    /// The entry itself is bad, so it will be the next time too.
+    pub(crate) fn blames_the_entry(self) -> bool {
+        matches!(self, Self::Damaged | Self::Outside)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct Failure {
     pub(crate) kind: Kind,
     what: String,
@@ -32,10 +44,6 @@ pub(crate) struct Failure {
 impl Failure {
     pub(crate) fn new(kind: Kind, what: impl fmt::Display) -> Self {
         Self { kind, what: what.to_string() }
-    }
-
-    pub(crate) fn code(&self) -> u8 {
-        self.kind as u8
     }
 }
 

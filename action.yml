@@ -25,6 +25,11 @@ inputs:
       ~/.cargo/registry/cache
       ~/.cargo/git/db
       target
+  cache-failure:
+    description: >-
+      What a cache that failed or was refused does. `warn` says so on the run's page and goes on as after a miss;
+      `fail` fails the step.
+    default: warn
   token:
     description: Reads the repository. Goes to git and the API only, and is not stored.
     default: ${{ github.token }}
@@ -32,13 +37,13 @@ outputs:
   toolchain:
     description: hit, miss or failed. Empty when left out.
   toolchain-key:
-    description: The key to save the toolchain under after a miss.
+    description: The key to save the toolchain under unless it was a hit. Empty if GitHub's API failed.
   toolchain-path:
     description: The paths to save with it.
   deps:
-    description: hit, partial (an older Cargo.lock's), miss or failed. Empty when left out.
+    description: hit, partial (another Cargo.lock's or Cargo.toml's), miss or failed. Empty when left out.
   deps-key:
-    description: The key to save the dependencies under after a miss or a partial hit.
+    description: The key to save the dependencies under unless they were a hit. Empty if GitHub's API failed.
   deps-path:
     description: The paths to save with it.
 runs:

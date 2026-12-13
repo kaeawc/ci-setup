@@ -27,12 +27,15 @@ cache. Saving stays with `actions/cache/save`, in the job that should save:
   id: setup
 - run: cargo test --locked
 
-- if: github.event_name == 'push' && steps.setup.outputs.toolchain == 'miss'
+- if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
   uses: actions/cache/save@v6
   with:
     path: ${{ steps.setup.outputs.toolchain-path }}
     key: ${{ steps.setup.outputs.toolchain-key }}
-- if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+# What tests left behind. One symlink there that leads out of `target` gets the whole entry refused.
+- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+  run: rm -rf target/tmp
+- if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
   uses: actions/cache/save@v6
   with:
     path: ${{ steps.setup.outputs.deps-path }}
@@ -50,8 +53,9 @@ runs it.
 | `skip` | | `toolchain`, `deps` or both: leave them out. |
 | `toolchain-prefix` | `toolchain-OS-ARCH-` | The key, up to the hash of `rust-toolchain.toml`, which is added. |
 | `toolchain-path` | `~/.rustup/toolchains/1.*` | |
-| `deps-prefix` | `deps-OS-ARCH-JOB-` | The key, up to the hashes of `rust-toolchain.toml` and `Cargo.lock`. Jobs of a matrix share the default. |
+| `deps-prefix` | `deps-OS-ARCH-JOB-` | The key, up to the hashes that are added. Jobs of a matrix share the default. |
 | `deps-path` | cargo's registry and git caches, and `target` | One path a line. |
+| `cache-failure` | `warn` | What a failed or refused cache does: `warn` and go on, or `fail` the step. 0.1.0 always fails. |
 | `token` | the job's | Needs `contents: read`. |
 
 Outputs: `toolchain` (`hit`, `miss`, `failed`), `deps` (`hit`, `partial`, `miss`, `failed`), and a `-key` and a
@@ -62,18 +66,47 @@ An entry is found only under the paths it was saved with, letter for letter. The
 `toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}` for `~/.rustup/toolchains/1.*`
 has the key and version the defaults ask for.
 
+## What the dependencies' key covers
+
+`rust-toolchain.toml`, `Cargo.lock`, and every `Cargo.toml` and `.cargo/config.toml` in the repository: a changed
+profile or feature makes cargo build dependencies again, also when `Cargo.lock` stays the same. After any change but one
+to the toolchain, the nearest entry is restored and reported as `partial`: the same `Cargo.lock`'s if there is one,
+otherwise the newest.
+
+- A file counts with all that is in it, so a new description is a `partial` too. That costs main one more save. rust-cache
+  reads the manifests instead, and leaves out the versions of your own crates.
+- It takes two requests to GitHub's API, however many crates there are: one for `rust-toolchain.toml`, and one for the
+  list of files, in which git's ids stand for what is in them. For 4,800 files with 660 `Cargo.toml` that list was 1.5 MB
+  and took 0.9 s, against 0.5 s for `Cargo.lock` alone (rust-lang/cargo, median of 3, `curl` on an Apple M3 Max,
+  2026-12-13). The code and the toolchain don't wait for it.
+- A `Cargo.toml`, `.cargo` or `.cargo/config.toml` that is a symlink counts by where it leads, not by what is in the
+  file there. `Cargo.lock` is followed.
+- GitHub lists no more than 100,000 files or 7 MB. For a larger repository a third request gets the top directory, and
+  only its `Cargo.toml` and `.cargo` count. The log says so.
+- Variables such as `RUSTFLAGS` or `CARGO_PROFILE_DEV_DEBUG` don't count, as they do for rust-cache. They are set in the
+  workflow: change `deps-prefix` there too.
+
 ## What happens when
 
 - **No cache for the toolchain:** a miss, named in the log. `rustup toolchain install` runs as soon as the code is there.
-- **No cache for the dependencies:** a miss, named in the log. An older `Cargo.lock`'s entry for the same toolchain
-  is taken if there is one. Cargo downloads and builds what is missing.
-- **Anything else** fails the step with its own exit code, after the other parts have finished. With
-  `continue-on-error: true` a job can go on without its caches.
+- **No cache for the dependencies:** a miss, named in the log. Cargo downloads and builds what is missing.
+- **A cache fails:** GitHub's API, the cache service or a download failed, or an archive is damaged or wants to write where it
+  may not. The output says `failed`, a warning on the run's page says why, and the job goes on as after a miss. With
+  `cache-failure: fail`, the step fails with the exit code below.
+- **Anything else** fails the step with its own exit code, after the other parts have finished.
 
 An archive is unpacked beside its place and moved there once all of it has been read and its checksum holds, so a
 cut or corrupt one leaves nothing. It may write only to the paths it was saved for: an entry, a hard link or a symlink
 that leads elsewhere is refused. A path that reaches the workspace's `.git`, also through a symlink, is bad usage: a hook saved
 there would run.
+
+GitHub never overwrites an entry, so a refused one stays, and saving under its key does nothing. After a refusal the
+`-key` output is therefore a new one, which ends in `-again`, and later runs look for that entry when they refuse the
+first. They download the bad one again each time, and warn, until someone deletes it: `gh cache delete <key>`.
+
+That happens once. If the second entry is refused too, the job itself makes what is refused, such as a build script's
+link to `/usr/lib` in `target`, and a third would be no better: nothing more is saved for this key, and every run warns
+and goes on without it. Remove the link before the save, as with `target/tmp` above, and delete both entries.
 
 A git command that makes no progress for two minutes is stopped, and a fetch then gets another try, up to three in all.
 After 30 minutes all of git is stopped.
@@ -88,13 +121,14 @@ arguments, so a later step that pushes needs its own.
 | 2 | Bad usage, or a variable GitHub sets is missing |
 | 3 | git could not fetch or check out the commit |
 | 4 | No `rust-toolchain.toml` or `Cargo.lock` at the commit, or the token can't read it |
-| 5 | The cache service or a download failed, after three tries |
+| 5 | GitHub's API, the cache service or a download failed, after three tries |
 | 6 | An archive is cut short, corrupt, or has no `rustc` where a toolchain should be |
 | 7 | An archive names a path outside its own |
-| 8 | The toolchain was a miss, and rustup could not install it |
+| 8 | The toolchain was not in the cache, and rustup could not install it |
 | 9 | A disk error |
 
-After several failures it is the code's, then the toolchain's, then the dependencies'.
+After several failures it is the code's, then the toolchain's, then the dependencies'. With `cache-failure: warn`, 5, 6
+and 7 are a warning and 0. The binary on its own fails unless it gets `--cache-failure warn`.
 
 ## Limits
 

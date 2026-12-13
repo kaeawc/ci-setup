@@ -3,7 +3,7 @@
 "use strict";
 const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { mkdtempSync } = require("node:fs");
+const { existsSync, mkdtempSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const pin = require("./binary.json");
 
@@ -42,10 +42,23 @@ async function install() {
   return join(dir, "ci-setup");
 }
 
+/** A release's binary is pinned one commit after its tag, so the tag's own commit still runs the one before. */
+function warnBeforeThePin() {
+  const manifest = join(__dirname, "Cargo.toml");
+  const version = existsSync(manifest) && /^version = "(.+)"$/m.exec(readFileSync(manifest, "utf8"))?.[1];
+  if (version && version !== pin.version) {
+    const instead = `pin the later commit whose binary.json names ${version}`;
+    console.log(`::warning title=ci-setup::this commit is ${version}, but still runs ${pin.version}: ${instead}`);
+  }
+}
+
 async function main() {
+  warnBeforeThePin();
   const input = (name) => (process.env[`INPUT_${name.toUpperCase()}`] ?? "").trim();
   const args = OPTIONS.filter(input).map((name) => `--${name}=${input(name)}`);
   for (const part of input("skip").split(/[\s,]+/).filter(Boolean)) args.push(`--skip=${part}`);
+  // Until binary.json pins a newer one, this file runs 0.1.0, which doesn't know the option and always fails.
+  if (pin.version !== "0.1.0" && input("cache-failure")) args.push(`--cache-failure=${input("cache-failure")}`);
   const env = { ...process.env, GITHUB_TOKEN: input("token") };
   delete env.INPUT_TOKEN;
   const run = spawnSync(await install(), args, { env, stdio: "inherit" });

@@ -86,6 +86,10 @@ class Server(http.server.BaseHTTPRequestHandler):
             first, last = (int(n) for n in wanted.removeprefix("bytes=").split("-"))
             last = min(last, len(body) - 1)
             return self.reply(206, body[first : last + 1], [("Content-Range", f"bytes {first}-{last}/{len(body)}")])
+        if "/git/trees/" in self.path:
+            listed = (line.split(None, 3) for line in run("git", "ls-tree", "-r", "HEAD", cwd=ROOT).splitlines())
+            tree = [{"path": path, "mode": mode, "type": kind, "sha": sha} for mode, kind, sha, path in listed]
+            return self.reply(200, json.dumps({"tree": tree, "truncated": False}).encode())
         name = self.path.split("/contents/")[1].split("?")[0]
         self.reply(200, (ROOT / name).read_bytes())
 
