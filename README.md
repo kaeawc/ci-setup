@@ -83,7 +83,7 @@ otherwise the newest.
   reads the manifests instead, and leaves out the versions of your own crates.
 - An entry saved after a `partial` keeps the crates built before the change, so it grows until the toolchain changes: a
   new profile took rust-build's from 171 to 292 MB ([run](https://github.com/kaeawc/ci-setup/actions/runs/49108123655),
-  2026-12-13).
+  2026-12-13). [`ci-setup prune`](#trimming-target-before-the-save) deletes those crates.
 - It takes two requests to GitHub's API, however many crates there are: one for `rust-toolchain.toml`, and one for the
   list of files, in which git's ids stand for what is in them. For 4,800 files with 660 `Cargo.toml` that list was 1.5 MB
   and took 0.9 s, against 0.5 s for `Cargo.lock` alone (rust-lang/cargo, median of 3, `curl` on an Apple M3 Max,
@@ -94,6 +94,36 @@ otherwise the newest.
   only its `Cargo.toml` and `.cargo` count. The log says so.
 - Variables such as `RUSTFLAGS` or `CARGO_PROFILE_DEV_DEBUG` don't count, as they do for rust-cache. They are set in the
   workflow: change `deps-prefix` there too.
+
+## Trimming `target` before the save
+
+`ci-setup prune` deletes from a profile's directory what the build no longer uses. Run it as a step of its own after the
+build and before the save, with the job's cargo commands run once more as `--message-format=json`. Everything is fresh,
+so nothing is built. The action doesn't do it for you: it runs before the build, and which commands the job builds
+with is the job's to say.
+
+```yaml
+- run: |
+    cargo clippy --all-targets --message-format=json > clippy.json
+    cargo test --no-run --message-format=json > test.json
+    ci-setup prune --profile-dir target/debug clippy.json test.json
+```
+
+- Each file is one command's messages (`-` or none is stdin). What any of them uses stays, so clippy's crates survive the
+  tests' pruning. A command that is left out has its crates deleted: give all of them.
+- The `compiler-artifact` and `build-script-executed` messages name every file in use with the 16 hex digits cargo puts
+  in its name. In `deps`, `build` and `.fingerprint` of each `--profile-dir` (default `target/debug`; repeatable, give
+  those the job built), an entry with such a hash that no message names is deleted. A binary of your own, which has no
+  hash in the name cargo reports, is found through its hard link in `deps`.
+- Nothing else is touched: not `incremental`, not the registry and git caches, and not a name that isn't `name-hash`
+  with a lowercase 16-digit hash. If cargo changes how it names files, the entry stays larger or the next build compiles
+  more, never wrong.
+- A command that printed no unit, a file that can't be read, or a directory in which no entry has a hash from the
+  messages is exit code 10, and nothing is deleted. A directory without `deps`, `build` and `.fingerprint` is 2.
+- Measured on this repository (`cargo test --no-run`, then `codegen-units = 64` under `[profile.dev]` and again, then
+  `cargo test --no-run --message-format=json > m.json && ci-setup prune m.json`; x86_64 Linux VM, 4 cores, 2026-12-13):
+  `target` was 220 MB, then 393 MB, then 275 MB, of which `incremental`, which `prune` leaves, is 90 MB. The next build
+  compiled nothing.
 
 ## What happens when
 
@@ -135,6 +165,7 @@ arguments, so a later step that pushes needs its own.
 | 7 | An archive names a path outside its own |
 | 8 | The toolchain was not in the cache, and rustup could not install it |
 | 9 | A disk error |
+| 10 | `prune` found no cargo messages it can use, or none that fit the directory, and deleted nothing |
 
 After several failures it is the code's, then the toolchain's, then the dependencies'. With `cache-failure: warn`, 5, 6
 and 7 are a warning and 0. The binary on its own fails unless it gets `--cache-failure warn`.
@@ -146,7 +177,7 @@ and 7 are a warning and 0. The binary on its own fails unless it gets `--cache-f
 - Code: one commit, detached. No submodules, no sparse checkout. LFS files stay pointers.
 - `rust-toolchain.toml` and `Cargo.lock` are read at the top of the repository.
 - Pin a version, such as `1.99.1`: an entry for `stable` would never be refreshed.
-- It doesn't find `Swatinem/rust-cache`'s entries, and nothing trims `target` before it is saved, as rust-cache does.
+- It doesn't find `Swatinem/rust-cache`'s entries, and `target` is trimmed only by `ci-setup prune`, which you add as a step.
 - A path can end in `*`, which stands for the rest of one name. There are no other wildcards.
 - When both caches miss it saves little: rustup and cargo do the work.
 
