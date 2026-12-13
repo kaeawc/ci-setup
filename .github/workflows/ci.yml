@@ -86,9 +86,9 @@ jobs:
             tar -xzf "$RUNNER_TEMP/$tool.tar.gz" -C "$HOME/.cargo/bin" "$tool"
           done <<'EOF'
           actionlint 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          lock-rules 59bcd9147d656b94e4901a709a0b7e7246ac399e77606f86e5bb72d46e6f615e kaeawc/lock-rules/releases/download/v0.4.0/lock-rules-x86_64-unknown-linux-musl-v0.4.0.tar.gz
-          release-plan 9eaf91dbee7eab8a372df5dcb2712b0709ad530aa943b953a1c7032443326536 kaeawc/release-plan/releases/download/v0.2.1/release-plan-x86_64-unknown-linux-musl-v0.2.1.tar.gz
-          repo-rules 42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475 kaeawc/repo-rules/releases/download/v0.2.0/repo-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+          lock-rules 59bcd9147d656b94e4901a709a0b7e7246ac399e77606f86e5bb72d46e6f615e tinkworks/lock-rules/releases/download/v0.4.0/lock-rules-x86_64-unknown-linux-musl-v0.4.0.tar.gz
+          release-plan 9eaf91dbee7eab8a372df5dcb2712b0709ad530aa943b953a1c7032443326536 tinkworks/release-plan/releases/download/v0.2.1/release-plan-x86_64-unknown-linux-musl-v0.2.1.tar.gz
+          repo-rules 42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475 tinkworks/repo-rules/releases/download/v0.2.0/repo-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
           EOF
       - run: repo-rules check
       - run: cargo deny --locked check
@@ -136,4 +136,4 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
       - if: failure() && github.workflow == 'CI' && github.event_name == 'push'
-        uses: kaeawc/ci-verdict/red-main@5e673bc63e8ee64567767a04a7ab526a4526e86b
+        uses: tinkworks/ci-verdict/red-main@5e673bc63e8ee64567767a04a7ab526a4526e86b

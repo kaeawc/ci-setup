@@ -1,5 +1,5 @@
 {
-  "releases": "https://github.com/kaeawc/ci-setup/releases/download",
+  "releases": "https://github.com/tinkworks/ci-setup/releases/download",
   "version": "0.2.0",
   "sha256": {
     "x86_64-unknown-linux-musl": "d37e08a6b8c41510c53e175a3c31fda145c62c3aca5e50e80e909037fe8b4117",

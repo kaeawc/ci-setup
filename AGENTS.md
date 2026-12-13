@@ -53,9 +53,9 @@ cargo fmt --check && cargo lint && cargo t
 ```
 
 CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos, and three of the sibling tools:
-[repo-rules](https://github.com/kaeawc/repo-rules) on `repo-rules.toml`, and on a pull request
-[lock-rules](https://github.com/kaeawc/lock-rules), which shows what it does to `Cargo.lock`, and
-[release-plan](https://github.com/kaeawc/release-plan), which says whether merging it releases a version. `ci` is the one
+[repo-rules](https://github.com/tinkworks/repo-rules) on `repo-rules.toml`, and on a pull request
+[lock-rules](https://github.com/tinkworks/lock-rules), which shows what it does to `Cargo.lock`, and
+[release-plan](https://github.com/tinkworks/release-plan), which says whether merging it releases a version. `ci` is the one
 check to require.
 
 ## Releasing
@@ -72,7 +72,7 @@ X in the action", copies the tag's: until then `main` warns that it runs the old
 ## Main is red
 
 The run summary lists the merges it covers. Find the one that broke the test with
-[one-unit](https://github.com/kaeawc/one-unit), then fix forward. Name the test as nextest prints it:
+[one-unit](https://github.com/tinkworks/one-unit), then fix forward. Name the test as nextest prints it:
 
 ```bash
 one-unit test ci-setup::<target> <name> --range <last green sha>..<red sha>

@@ -1,4 +1,4 @@
-# This repository's own rules, checked without compiling anything by https://github.com/kaeawc/repo-rules.
+# This repository's own rules, checked without compiling anything by https://github.com/tinkworks/repo-rules.
 
 [[agree]]
 id = "msrv"
