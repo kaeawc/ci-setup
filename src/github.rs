@@ -1,11 +1,11 @@
-//! The two questions asked of GitHub: what a file is at a commit, and where a cache entry is.
+//! The questions asked of GitHub: what the files are at a commit, and where a cache entry is.
 
 use serde_json::{Value, json};
 use ureq::Agent;
 
 use crate::download::{Miss, refused, transport, with_retries};
 use crate::failure::{Failure, Kind};
-use crate::plan::Lookup;
+use crate::plan::{self, Lookup};
 
 /// Larger than any lockfile or answer.
 const MOST: u64 = 64 * 1024 * 1024;
@@ -19,22 +19,68 @@ pub(crate) struct Repo<'a> {
     pub(crate) token: Option<&'a str>,
 }
 
+/// What the dependencies' key needs to know of the repository's files.
+pub(crate) struct Inputs {
+    /// Says what `Cargo.lock` is: git's id for it.
+    pub(crate) lockfile: String,
+    /// `plan::manifests` of all files, or of the top directory's.
+    pub(crate) manifests: String,
+    /// GitHub didn't list the whole repository, so only the top directory counts.
+    pub(crate) only_top: bool,
+}
+
 impl Repo<'_> {
     pub(crate) fn file(&self, path: &str) -> Result<Vec<u8>, Failure> {
-        let url = format!("{}/repos/{}/contents/{path}?ref={}", self.api, self.name, self.sha);
+        self.get(&format!("contents/{path}?ref={}", self.sha), path)
+    }
+
+    /// One request, however many files there are: git's ids stand for what is in them. Two when the repository
+    /// is too large for GitHub to list whole (100,000 files or 7 MB of names).
+    pub(crate) fn inputs(&self) -> Result<Inputs, Failure> {
+        let list = |how: &str| {
+            let body = self.get(&format!("git/trees/{}{how}", self.sha), "the list of files")?;
+            let bad = || Failure::new(Kind::Cache, "the list of files makes no sense");
+            let answer: Value = serde_json::from_slice(&body).map_err(|_| bad())?;
+            answer.get("tree").is_some_and(Value::is_array).then_some(answer).ok_or_else(bad)
+        };
+        let mut answer = list("?recursive=1")?;
+        let only_top = answer["truncated"] == true;
+        if only_top {
+            answer = list("")?;
+        }
+        let files = answer["tree"].as_array().into_iter().flatten().filter(|f| only_top || f["type"] == "blob");
+        let files: Vec<_> = files.filter_map(|f| Some((f["path"].as_str()?, f["sha"].as_str()?, f["mode"].as_str()?))).collect();
+        let lockfile = match files.iter().find(|(path, ..)| *path == "Cargo.lock") {
+            // A symlink's id says only where it leads. The API follows it.
+            Some((.., "120000")) => plan::hash_files(&[&self.file("Cargo.lock")?]),
+            Some((_, id, _)) => (*id).to_owned(),
+            None => return Err(Failure::new(Kind::KeyFile, format!("Cargo.lock at {}: it isn't there", self.sha))),
+        };
+        Ok(Inputs { lockfile, manifests: plan::manifests(files.iter().map(|(path, id, _)| (*path, *id))), only_top })
+    }
+
+    /// `what` is for the message.
+    fn get(&self, path: &str, what: &str) -> Result<Vec<u8>, Failure> {
+        let url = format!("{}/repos/{}/{path}", self.api, self.name);
+        let mut kind = Kind::KeyFile;
         let read = with_retries(|| {
             let mut get = self.agent.get(&url).header("Accept", "application/vnd.github.raw+json");
             if let Some(token) = self.token {
                 get = get.header("Authorization", format!("Bearer {token}"));
             }
-            let mut res = get.call().map_err(|e| transport(&e))?;
-            match res.status().as_u16() {
+            let read = get.call().map_err(|e| transport(&e)).and_then(|mut res| match res.status().as_u16() {
                 200 => res.body_mut().with_config().limit(MOST).read_to_vec().map_err(|e| transport(&e)),
                 404 => Err(Miss::Final("it isn't there, or the token can't read it".to_owned())),
+                403 if res.headers().get("x-ratelimit-remaining").is_some_and(|left| left == "0") => {
+                    Err(Miss::Retry("the token's requests for this hour are used up".to_owned()))
+                }
                 status => Err(refused(status)),
-            }
+            });
+            // GitHub's trouble, not the commit's.
+            kind = if matches!(read, Err(Miss::Retry(_))) { Kind::Cache } else { Kind::KeyFile };
+            read
         });
-        read.map_err(|why| Failure::new(Kind::KeyFile, format!("{path} at {}: {why}", self.sha)))
+        read.map_err(|why| Failure::new(kind, format!("{what} at {}: {why}", self.sha)))
     }
 }
 
@@ -55,8 +101,7 @@ impl Cache<'_> {
     /// `None` is a miss: the service answered, and has no such entry.
     pub(crate) fn find(&self, lookup: &Lookup) -> Result<Option<Found>, Failure> {
         let url = format!("{}/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL", self.url.trim_end_matches('/'));
-        let restore_keys: Vec<&str> = lookup.fallback.iter().map(String::as_str).collect();
-        let ask = json!({"key": lookup.key, "restore_keys": restore_keys, "version": lookup.version}).to_string();
+        let ask = json!({"key": lookup.key, "restore_keys": lookup.fallbacks, "version": lookup.version}).to_string();
         let answer = with_retries(|| {
             let post = self.agent.post(&url).header("Content-Type", "application/json");
             let mut res = post.header("Authorization", format!("Bearer {}", self.token)).send(&ask).map_err(|e| transport(&e))?;

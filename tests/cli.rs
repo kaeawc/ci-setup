@@ -7,12 +7,15 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
-use fake::{CACHE_TOKEN, Job, Network, Ran, TOKEN};
+use fake::{CACHE_TOKEN, Job, Network, RUN, Ran, TOKEN};
 
-/// What `hashFiles()` gives for the repository's `rust-toolchain.toml` and `Cargo.lock`.
+/// What `hashFiles()` gives for the repository's `rust-toolchain.toml`.
 const TOOLCHAIN_KEY: &str = "toolchain-Linux-X64-59fc0fdc20fe49ef0eb767dc8eefccf04f345fecf666401e0dd3b4784c0de17d";
-const DEPS_KEY: &str = "deps-Linux-X64-test-59fc0fdc20fe49ef-9a8aff2911d1e66512423150fde438c19370f8db18703476e0a18ebcc5c9adcf";
-const OLD_DEPS_KEY: &str = "deps-Linux-X64-test-59fc0fdc20fe49ef-an-older-lockfile";
+/// The start of that hash, git's id for `Cargo.lock`, and the start of what
+/// `printf 'Cargo.toml\0%s\n' "$(git hash-object Cargo.toml)" | sha256sum` gives.
+const DEPS_KEY: &str = "deps-Linux-X64-test-59fc0fdc20fe49ef-711a7928d0cf176115be8a3253a55d26f03d0aab-02432b7c6b32e4d1";
+/// The key 0.1.0 made for the same files.
+const OLD_DEPS_KEY: &str = "deps-Linux-X64-test-59fc0fdc20fe49ef-9a8aff2911d1e66512423150fde438c19370f8db18703476e0a18ebcc5c9adcf";
 const RUSTC: &str = "../../../.rustup/toolchains/1.99.1-x/bin/rustc";
 
 enum Item<'a> {
@@ -82,6 +85,11 @@ fn no_toolchain(job: &Job) {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// The key the last run gave for saving the dependencies.
+fn deps_key(job: &Job) -> String {
+    job.outputs().lines().rev().find_map(|l| l.strip_prefix("deps-key=")).expect("a key").to_owned()
+}
+
 #[test]
 fn prints_its_version() {
     let out = Command::new(env!("CARGO_BIN_EXE_ci-setup")).arg("--version").output().expect("run ci-setup");
@@ -120,7 +128,7 @@ fn restores_everything() {
     assert_eq!(target.join("libbig.rlib").metadata().expect("file").nlink(), 2);
     assert_eq!(target.metadata().expect("directory").mtime(), 1_700_000_000);
     assert!(job.home.join(".cargo/registry/index/x/config.json").is_file());
-    assert_eq!(fs::read_dir(&job.workspace).expect("list").count(), 4, "a staging directory is left");
+    assert_eq!(fs::read_dir(&job.workspace).expect("list").count(), 5, "a staging directory is left");
     assert!(!job.home.join("rustup.log").exists());
     assert_eq!(
         job.outputs(),
@@ -160,6 +168,159 @@ fn an_older_lockfiles_dependencies_will_do() {
     job.run(&["--skip", "toolchain"]).expect(0, &[&format!("deps: partial hit: {OLD_DEPS_KEY}")]);
     assert!(job.outputs().starts_with(&format!("deps=partial\ndeps-key={DEPS_KEY}\n")));
     assert!(job.workspace.join("target/old").is_file());
+}
+
+#[test]
+fn a_changed_manifest_is_no_hit() {
+    let deps = || archive(&[Item::File("target/x", b"x")]);
+    let changes = [
+        ("Cargo.toml", "[profile.dev]\nopt-level = 1\n"),
+        ("crates/a/Cargo.toml", "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n"),
+        (".cargo/config.toml", "[build]\nrustflags = [\"-Cforce-frame-pointers\"]\n"),
+    ];
+    for (name, text) in changes {
+        let job = Job::new("manifest");
+        job.cache(DEPS_KEY, deps(), Network::Good);
+        // Newer, but another lockfile's: the entry above is nearer.
+        job.cache(OLD_DEPS_KEY, deps(), Network::Good);
+        let sha = job.commit(name, text);
+        let args = ["--skip", "toolchain", "--sha", &sha];
+        job.run(&args).expect(0, &[&format!("deps: partial hit: {DEPS_KEY}")]);
+        let new = deps_key(&job);
+        assert_ne!(new, DEPS_KEY, "{name}");
+        // One request for the toolchain file, and one for all the others.
+        assert_eq!(job.server.lock().expect("lock").api_asked.len(), 2);
+
+        job.cache(&new, deps(), Network::Good);
+        job.run(&args).expect(0, &[&format!("deps: hit: {new}")]);
+    }
+
+    let job = Job::new("manifest");
+    job.cache(DEPS_KEY, deps(), Network::Good);
+    let sha = job.commit("src/main.rs", "fn main() {}\n");
+    job.run(&["--skip", "toolchain", "--sha", &sha]).expect(0, &["deps: hit"]);
+}
+
+#[test]
+fn a_repository_too_large_to_list_counts_its_top() {
+    let job = Job::new("large");
+    job.server.lock().expect("lock").large = true;
+    job.cache(DEPS_KEY, archive(&[Item::File("target/x", b"x")]), Network::Good);
+    let run = |sha: &str, says: &str| {
+        job.run(&["--skip", "toolchain", "--sha", sha]).expect(0, &[says, "only the top Cargo.toml and .cargo count"]);
+    };
+    run(&job.sha, "deps: hit");
+    assert_eq!(job.server.lock().expect("lock").api_asked.len(), 3);
+    run(&job.commit("crates/a/Cargo.toml", "a"), "deps: hit");
+    run(&job.commit(".cargo/config.toml", "a"), "deps: partial hit");
+    let before = deps_key(&job);
+    run(&job.commit("Cargo.lock", "lock 2"), "deps: partial hit");
+    assert_ne!(deps_key(&job), before);
+}
+
+#[test]
+fn a_lockfile_behind_a_symlink_counts_with_what_is_in_it() {
+    let job = Job::new("lock-link");
+    job.commit("locks/one", "lock 1");
+    job.commit_removal("Cargo.lock");
+    let one = job.commit_link("Cargo.lock", "locks/one");
+    let two = job.commit("locks/one", "lock 2");
+    let key = |sha: &str| {
+        job.run(&["--skip", "toolchain", "--sha", sha]).expect(0, &["deps: miss"]);
+        deps_key(&job)
+    };
+    assert_ne!(key(&one), key(&two));
+}
+
+#[test]
+fn a_refused_entry_gets_replaced() {
+    let bad = || archive(&[Item::Symlink("target/tmp/x", "/etc")]);
+    let again = |run: &str| format!("{DEPS_KEY}-again-{run}");
+    let job = Job::new("replaced");
+    job.cache(DEPS_KEY, bad(), Network::Good);
+    // The service never overwrites an entry, so saving under the same key would change nothing.
+    job.run(&["--skip", "toolchain"]).expect(7, &[&format!("deps: failed: unpacking {DEPS_KEY}: it names target/tmp/x -> /etc")]);
+    assert!(job.outputs().starts_with("deps=failed\n"), "{}", job.outputs());
+    assert_eq!(deps_key(&job), again(RUN));
+
+    // What replaces it can be bad too, and is replaced in turn.
+    job.cache(&again("1"), bad(), Network::Good);
+    job.run(&["--skip", "toolchain"]).expect(7, &[&format!("deps: failed: unpacking {}: ", again("1"))]);
+    assert_eq!(deps_key(&job), again(RUN));
+    job.cache(&again("2"), archive(&[Item::File("target/good", b"x")]), Network::Good);
+    let ran = job.run(&["--skip", "toolchain"]);
+    ran.expect(0, &[&format!("deps: hit: {}", again("2")), "in place of a refused one", "::warning title=ci-setup::unpacking"]);
+    assert!(job.workspace.join("target/good").is_file() && !job.workspace.join("target/tmp").exists());
+    assert!(job.outputs().contains("deps=hit\n"));
+
+    // Another lockfile's entry was refused: nothing has this commit's own key yet.
+    let job = Job::new("replaced");
+    job.cache(OLD_DEPS_KEY, bad(), Network::Good);
+    job.run(&["--skip", "toolchain"]).expect(7, &[]);
+    assert_eq!(deps_key(&job), DEPS_KEY);
+
+    let job = Job::new("replaced");
+    job.cache(TOOLCHAIN_KEY, b"not zstd".to_vec(), Network::Good);
+    job.cache(&format!("{TOOLCHAIN_KEY}-again-1"), toolchain(), Network::Good);
+    job.run(&["--skip", "deps"]).expect(0, &[&format!("toolchain: hit: {TOOLCHAIN_KEY}-again-1")]);
+}
+
+#[test]
+fn goes_on_without_its_caches_when_told_to() {
+    let job = Job::new("warn");
+    let warn = |more: &[&str]| job.run(&[&["--cache-failure", "warn"], more].concat());
+    let went_on = |says: &[&str]| {
+        let ran = warn(&[]);
+        ran.expect(0, &["toolchain: installed by rustup", "ready"]);
+        ran.expect(0, says);
+        assert!(job.workspace.join("Cargo.lock").is_file());
+        let outputs = job.outputs();
+        assert!(outputs.contains("toolchain=failed\n") && outputs.contains("deps=failed\n"), "{outputs}");
+        no_toolchain(&job);
+        fs::remove_file(job.dir.join("output")).expect("remove");
+        outputs
+    };
+    let said = |part: &str, why: &str| format!("::warning title=ci-setup::no {part} cache: {why}");
+
+    job.server.lock().expect("lock").service_down = true;
+    went_on(&[&said("toolchain", "looking up"), &said("deps", "looking up")]);
+    job.server.lock().expect("lock").service_down = false;
+
+    // The API is down, or the token has no requests left: there isn't even a key.
+    for refusal in [(500, "X-A: b"), (403, "X-RateLimit-Remaining: 0")] {
+        job.server.lock().expect("lock").api_refuses = Some(refusal);
+        let outputs = went_on(&[&said("toolchain", "rust-toolchain.toml at"), &said("deps", "")]);
+        assert!(outputs.contains("toolchain-key=\n") && outputs.contains("deps-key=\n"), "{outputs}");
+        job.run(&[]).expect(5, &["code: ", "3 times"]);
+        fs::remove_file(job.dir.join("output")).expect("remove");
+    }
+    // The token may not read the repository: that is no outage.
+    job.server.lock().expect("lock").api_refuses = Some((403, "X-A: b"));
+    warn(&[]).expect(4, &["the server answered 403"]);
+    job.server.lock().expect("lock").api_refuses = None;
+
+    job.cache(TOOLCHAIN_KEY, b"not zstd".to_vec(), Network::Good);
+    job.cache(DEPS_KEY, archive(&[Item::File("../../../.ssh/x", b"x")]), Network::Good);
+    went_on(&[&said("toolchain", "unpacking"), &said("deps", "unpacking"), "outside the paths it may fill"]);
+
+    // What isn't a cache's failure fails as always.
+    job.program("rustup", "exit 1");
+    warn(&[]).expect(8, &["toolchain: failed: rustup"]);
+    warn(&["--sha", &"0".repeat(40)]).expect(3, &["code: failed"]);
+    let sha = job.commit_removal("Cargo.lock");
+    warn(&["--skip", "toolchain", "--sha", &sha]).expect(4, &["deps: failed: Cargo.lock at"]);
+    fs::create_dir_all(job.home.join(".rustup")).and_then(|()| fs::write(job.toolchain(), "in the way")).expect("write");
+    job.server.lock().expect("lock").entries[0].archive = toolchain();
+    warn(&["--skip", "deps"]).expect(9, &["toolchain: failed:"]);
+}
+
+#[test]
+fn an_archive_gives_the_runner_no_commands() {
+    let job = Job::new("commands");
+    job.cache(DEPS_KEY, archive(&[Item::File("../x\n::stop-commands::%0A", b"x")]), Network::Good);
+    let ran = job.run(&["--skip", "toolchain", "--cache-failure", "warn"]);
+    ran.expect(0, &["it names ../x ::stop-commands::%0A, outside", "it names ../x ::stop-commands::%250A, outside"]);
+    assert!(!ran.said.contains("\n::stop"), "{}", ran.said);
 }
 
 #[test]
@@ -277,6 +438,7 @@ fn a_symlink_to_git_is_seen_through() {
     job.server.lock().expect("lock").waits_for = Some(job.workspace.join("x/HEAD"));
     let ran = job.run(&["--skip", "toolchain", "--deps-path", "x/hooks", "--sha", &sha]);
     ran.expect(7, &["deps: failed:", "belongs to git alone"]);
+    assert_eq!(deps_key(&job), DEPS_KEY, "the entry isn't to blame, so nothing replaces it");
     assert!(!job.workspace.join(".git/hooks/post-checkout").exists());
 }
 
@@ -343,11 +505,11 @@ fn names_a_key_file_or_commit_that_is_not_there() {
     let sha = "0".repeat(40);
     job.run(&["--skip", "toolchain", "--skip", "deps", "--sha", &sha]).expect(3, &["code: failed: git fetch: exit status: 128"]);
     // Both fail: the code comes first.
-    job.run(&["--sha", &sha]).expect(3, &["code: failed", "cache keys: failed: rust-toolchain.toml at 0000"]);
+    job.run(&["--sha", &sha]).expect(3, &["code: failed", "toolchain: failed: rust-toolchain.toml at 0000", "deps: failed: "]);
 
-    job.server.lock().expect("lock").files.remove(&format!("Cargo.lock?ref={}", job.sha));
-    job.run(&[]).expect(4, &["code: ", "cache keys: failed: Cargo.lock at"]);
-    job.run(&["--skip", "deps"]).expect(0, &["toolchain: installed by rustup"]);
+    let sha = job.commit_removal("Cargo.lock");
+    job.run(&["--sha", &sha]).expect(4, &["code: ", "toolchain: installed by rustup", "deps: failed: Cargo.lock at"]);
+    job.run(&["--skip", "deps", "--sha", &sha]).expect(0, &["toolchain: installed by rustup"]);
 }
 
 #[test]
@@ -413,6 +575,14 @@ fn the_action_runs_the_pinned_binary() {
     job.action(None, &inputs).expect(0, &["toolchain: hit", "ready"]);
     assert!(job.toolchain().join("1.99.1-x/bin/rustc").is_file() && job.workspace.join("Cargo.lock").is_file());
 
+    // What action.yml asks for, unless the job wants the binary's own answer.
+    job.server.lock().expect("lock").service_down = true;
+    let (warn, fail) = (("cache-failure", "warn"), ("cache-failure", "fail"));
+    job.action(None, &[warn]).expect(0, &["::warning title=ci-setup::no deps cache", "ready"]);
+    job.action(None, &[fail]).expect(5, &["::error title=ci-setup::exit code 5"]);
+    // 0.1.0 doesn't know the option.
+    job.action_of("0.1.0", "0.1.0", None, &[warn]).expect(5, &["deps: failed"]);
+
     // The binary's own exit code, and an annotation.
     job.action(None, &[("sha", "main")]).expect(2, &["is not a full commit id", "::error title=ci-setup::exit code 2"]);
 }
@@ -423,6 +593,17 @@ fn the_action_runs_nothing_else() {
     job.action(Some(&"0".repeat(64)), &[]).expect(1, &["::error title=ci-setup::", "not the pinned 0000"]);
     job.action(Some(""), &[]).expect(1, &["binary.json pins no release for"]);
     assert!(!job.workspace.exists());
+}
+
+#[test]
+fn the_action_says_when_it_is_older_than_its_release() {
+    let job = Job::new("before");
+    let skip = [("skip", "toolchain deps")];
+    let says = "::warning title=ci-setup::this commit is 9.9.9, but still runs 9.9.8: pin the commit that the tag action/v9.9.9 points to";
+    job.action_of("9.9.9", "9.9.8", None, &skip).expect(0, &[says, "ready"]);
+    let same = job.action(None, &skip);
+    same.expect(0, &["ready"]);
+    assert!(!same.said.contains("::warning"), "{}", same.said);
 }
 
 #[test]

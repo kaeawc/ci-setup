@@ -25,6 +25,8 @@ const TARGET: &str = if cfg!(target_os = "macos") {
     "x86_64-unknown-linux-musl"
 };
 
+/// `GITHUB_RUN_ID`.
+pub(crate) const RUN: &str = "4711";
 pub(crate) const TOOLCHAIN_FILE: &str = "[toolchain]\nchannel = \"1.99.1\"\n";
 pub(crate) const TOKEN: &str = "ghs_code-token";
 pub(crate) const CACHE_TOKEN: &str = "cache-token";
@@ -47,9 +49,18 @@ pub(crate) struct Entry {
 
 #[derive(Default)]
 pub(crate) struct Server {
-    pub(crate) files: BTreeMap<String, Vec<u8>>,
+    /// The release's archives.
+    files: BTreeMap<String, Vec<u8>>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) service_down: bool,
+    /// What the API answers instead of a file or the list of files, if anything: a status, and a header.
+    pub(crate) api_refuses: Option<(u16, &'static str)>,
+    /// The repository is too large for the API to list whole.
+    pub(crate) large: bool,
+    /// The questions asked of the API, without the repository's name.
+    pub(crate) api_asked: Vec<String>,
+    /// The repository's directory.
+    repo: PathBuf,
     /// No archive is sent before this exists.
     pub(crate) waits_for: Option<PathBuf>,
     /// The bodies of the questions asked of the cache service.
@@ -78,12 +89,6 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).expect("UTF-8").trim().to_owned()
 }
 
-/// What the API answers for the files the keys are made of.
-fn key_files(sha: &str) -> [(String, Vec<u8>); 2] {
-    let files = [("rust-toolchain.toml", TOOLCHAIN_FILE), ("Cargo.lock", "lock 1")];
-    files.map(|(name, text)| (format!("{name}?ref={sha}"), text.as_bytes().to_vec()))
-}
-
 fn commit_all(repo: &Path) -> String {
     git(repo, &["add", "."]);
     git(repo, &["commit", "--quiet", "--message=one"]);
@@ -103,11 +108,11 @@ impl Job {
         }
         fs::write(repo.join("rust-toolchain.toml"), TOOLCHAIN_FILE).expect("write");
         fs::write(repo.join("Cargo.lock"), "lock 1").expect("write");
+        fs::write(repo.join("Cargo.toml"), "manifest 1").expect("write");
         git(&repo, &["init", "--quiet", "--initial-branch=main"]);
         let sha = commit_all(&repo);
 
-        let server = Arc::new(Mutex::new(Server::default()));
-        server.lock().expect("lock").files = key_files(&sha).into();
+        let server = Arc::new(Mutex::new(Server { repo, ..Server::default() }));
         let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let (shared, at) = (Arc::clone(&server), url.clone());
@@ -133,7 +138,15 @@ impl Job {
     /// Adds a commit with one more file to the repository, and gives its id.
     pub(crate) fn commit(&self, name: &str, text: &str) -> String {
         let repo = self.dir.join("server/owner/app");
-        fs::write(repo.join(name), text).expect("write");
+        let file = repo.join(name);
+        fs::create_dir_all(file.parent().expect("a directory")).and_then(|()| fs::write(file, text)).expect("write");
+        commit_all(&repo)
+    }
+
+    /// The same without a file that was there.
+    pub(crate) fn commit_removal(&self, name: &str) -> String {
+        let repo = self.dir.join("server/owner/app");
+        fs::remove_file(repo.join(name)).expect("remove");
         commit_all(&repo)
     }
 
@@ -141,9 +154,7 @@ impl Job {
     pub(crate) fn commit_link(&self, name: &str, target: &str) -> String {
         let repo = self.dir.join("server/owner/app");
         symlink(target, repo.join(name)).expect("link");
-        let sha = commit_all(&repo);
-        self.server.lock().expect("lock").files.extend(key_files(&sha));
-        sha
+        commit_all(&repo)
     }
 
     /// Makes the workspace a worktree of a repository in the home.
@@ -169,10 +180,16 @@ impl Job {
     /// `node index.js` as the runner starts it, with `sha256` as the pinned hash of the real binary's archive
     /// unless it is given.
     pub(crate) fn action(&self, sha256: Option<&str>, inputs: &[(&str, &str)]) -> Ran {
-        let (target, version) = (TARGET, env!("CARGO_PKG_VERSION"));
+        self.action_of("9.9.9", "9.9.9", sha256, inputs)
+    }
+
+    /// The same at a commit whose `Cargo.toml` says `source` and whose `binary.json` pins `version`.
+    pub(crate) fn action_of(&self, source: &str, version: &str, sha256: Option<&str>, inputs: &[(&str, &str)]) -> Ran {
+        let target = TARGET;
         let (action, temp) = (self.dir.join("action"), self.dir.join("temp"));
         fs::create_dir_all(&temp).and_then(|()| fs::create_dir_all(&action)).expect("mkdir");
         fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("index.js"), action.join("index.js")).expect("copy");
+        fs::write(action.join("Cargo.toml"), format!("[package]\nversion = \"{source}\"\n")).expect("write");
         let binary = Path::new(env!("CARGO_BIN_EXE_ci-setup"));
         let mut tar = Command::new("tar");
         tar.args(["-czf", "-", "-C"]).arg(binary.parent().expect("a directory")).arg("ci-setup");
@@ -207,6 +224,7 @@ impl Job {
             .env("GITHUB_REPOSITORY", "owner/app")
             .env("GITHUB_SHA", &self.sha)
             .env("GITHUB_JOB", "test")
+            .env("GITHUB_RUN_ID", RUN)
             .env("GITHUB_OUTPUT", self.dir.join("output"))
             .env("RUNNER_OS", "Linux")
             .env("RUNNER_ARCH", "X64")
@@ -269,12 +287,19 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
     let path = head.split(' ').nth(1).unwrap_or_default();
     let bearer = header("authorization").unwrap_or_default();
     let mut server = shared.lock().expect("lock");
-    let (status, range, reply, send) = if let Some(file) = path.strip_prefix("/api/repos/owner/app/contents/") {
+    let mut more = String::new();
+    let (status, range, reply, send) = if let Some(asked) = path.strip_prefix("/api/repos/owner/app/") {
         assert_eq!(bearer, format!("Bearer {TOKEN}"));
-        match server.files.get(file) {
-            Some(text) => (200, None, text.clone(), text.len()),
-            None => (404, None, b"{}".to_vec(), 2),
-        }
+        server.api_asked.push(asked.to_owned());
+        let (status, reply) = match server.api_refuses {
+            Some((status, header)) => {
+                more = format!("{header}\r\n");
+                (status, Vec::new())
+            }
+            None => api(&server, asked).map_or_else(|| (404, b"{}".to_vec()), |reply| (200, reply)),
+        };
+        let length = reply.len();
+        (status, None, reply, length)
     } else if path.starts_with("/releases/") {
         let binary = server.files[path].clone();
         let length = binary.len();
@@ -299,9 +324,38 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
     };
     drop(server);
     let range = range.map(|r| format!("Content-Range: {r}\r\n")).unwrap_or_default();
-    let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{range}Connection: close\r\n\r\n", reply.len());
+    let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{range}{more}Connection: close\r\n\r\n", reply.len());
     let mut to = &stream;
     let _ = to.write_all(head.as_bytes()).and_then(|()| to.write_all(&reply[..send]));
+}
+
+/// A file at a commit, or the list of files there, from the repository itself.
+fn api(server: &Server, asked: &str) -> Option<Vec<u8>> {
+    let read = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&server.repo).output().expect("run git");
+        out.status.success().then_some(out.stdout)
+    };
+    if let Some((name, sha)) = asked.strip_prefix("contents/").and_then(|file| file.split_once("?ref=")) {
+        // Like the API, this follows a symlink.
+        let listed = String::from_utf8(read(&["ls-tree", sha, name])?).expect("UTF-8");
+        let file = read(&["show", &format!("{sha}:{name}")])?;
+        let target = String::from_utf8_lossy(&file).into_owned();
+        return if listed.starts_with("120000") { read(&["show", &format!("{sha}:{target}")]) } else { Some(file) };
+    }
+    let sha = asked.strip_prefix("git/trees/").expect("a tree");
+    let (sha, whole) = sha.strip_suffix("?recursive=1").map_or((sha, false), |sha| (sha, true));
+    // `-t` lists directories too, as the API does.
+    let args = ["ls-tree", sha, "-r", "-t"];
+    let listed = String::from_utf8(read(&args[..if whole { 4 } else { 2 }])?).expect("UTF-8");
+    let entry = |line: &str| {
+        let (what, path) = line.split_once('\t').expect("a path");
+        let what: Vec<_> = what.split(' ').collect();
+        json!({"path": path, "mode": what[0], "type": what[1], "sha": what[2]})
+    };
+    // A list that was cut off isn't one to count on.
+    let cut = if whole && server.large { 1 } else { usize::MAX };
+    let tree: Vec<_> = listed.lines().take(cut).map(entry).collect();
+    Some(json!({"tree": tree, "truncated": cut == 1}).to_string().into_bytes())
 }
 
 /// As GitHub does: the key itself, else the newest entry whose key starts with one of the keys.

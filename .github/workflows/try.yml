@@ -111,6 +111,51 @@ jobs:
         env:
           CARGO_TERM_COLOR: never
 
+  # An entry with a symlink that leads out of its path: refused, not overwritten, and replaced by another.
+  refused:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *get
+      - *serve
+      - id: miss
+        uses: ./try
+        with: &one
+          skip: toolchain
+          deps-path: refused
+          deps-prefix: try-refused-${{ github.run_id }}-
+      - run: test "$DEPS" = miss && mkdir refused && ln -s /etc refused/out
+        env:
+          DEPS: ${{ steps.miss.outputs.deps }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: refused
+          key: ${{ steps.miss.outputs.deps-key }}
+      - run: rm refused/out && touch refused/good
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: refused
+          key: ${{ steps.miss.outputs.deps-key }}
+      - run: rm -r refused
+      - id: refused
+        uses: ./try
+        with: *one
+      - run: test "$DEPS" = failed && test ! -e refused && mkdir refused && touch refused/good
+        env:
+          DEPS: ${{ steps.refused.outputs.deps }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: refused
+          key: ${{ steps.refused.outputs.deps-key }}
+      - run: rm -r refused
+      - id: replaced
+        uses: ./try
+        with: *one
+      - run: test "$DEPS" = hit && test -f refused/good
+        env:
+          DEPS: ${{ steps.replaced.outputs.deps }}
+
   # What ci-setup replaces, for its time.
   before:
     needs: empty

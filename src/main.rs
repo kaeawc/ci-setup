@@ -16,15 +16,17 @@ use std::io::Write as _;
 use std::panic::resume_unwind;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::LazyLock;
 use std::thread::{self, ScopedJoinHandle};
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
+use ureq::Agent;
 
 use code::{Code, Limits};
 use download::Download;
 use failure::{Failure, Kind};
-use github::{Cache, Repo};
+use github::{Cache, Found, Repo};
 use place::Places;
 use plan::Lookup;
 use unpack::Stage;
@@ -36,9 +38,10 @@ use unpack::Stage;
     about,
     after_help = "Run it through the action: GitHub gives the cache service's address and token only to actions.\n\n\
                   Exit codes: 0 ready (a cache that missed is named), 2 bad usage, 3 git failed, 4 no \
-                  rust-toolchain.toml or Cargo.lock at the commit, 5 the cache service or a download failed, \
+                  rust-toolchain.toml or Cargo.lock at the commit, 5 GitHub's API, the cache service or a download failed, \
                   6 a damaged archive, 7 an archive that names a path outside its own, 8 rustup failed, 9 a disk \
-                  error. After several failures it is the code's, then the toolchain's, then the dependencies'."
+                  error. After several failures it is the code's, then the toolchain's, then the dependencies'. With \
+                  --cache-failure warn, 5, 6 and 7 are a warning and 0."
 )]
 struct Cli {
     /// The full commit id to check out [default: the run's]
@@ -62,6 +65,16 @@ struct Cli {
     /// What the dependencies were saved from, one path a line, written as for actions/cache.
     #[arg(long, value_name = "PATHS", default_value = "~/.cargo/registry/index\n~/.cargo/registry/cache\n~/.cargo/git/db\ntarget")]
     deps_path: String,
+    /// What a cache that failed or was refused does: `fail` ends with its exit code; `warn` says so and goes on
+    /// as after a miss.
+    #[arg(long, value_name = "WHAT", default_value = "fail")]
+    cache_failure: CacheFailure,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CacheFailure {
+    Fail,
+    Warn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -83,7 +96,7 @@ impl Part {
 #[derive(Clone, Copy)]
 enum Outcome {
     Hit,
-    /// Dependencies of an older `Cargo.lock`.
+    /// Dependencies of another `Cargo.lock` or `Cargo.toml`.
     Partial,
     Miss,
 }
@@ -111,12 +124,12 @@ struct Want<'a> {
 fn main() -> ExitCode {
     match run(&Cli::parse(), Instant::now()) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(code) => ExitCode::from(code),
+        Err(kind) => ExitCode::from(kind as u8),
     }
 }
 
 /// Everything that can be wrong with the request is found before anything is touched.
-fn run(cli: &Cli, start: Instant) -> Result<(), u8> {
+fn run(cli: &Cli, start: Instant) -> Result<(), Kind> {
     let prepare = || {
         let wanted = |part: &Part| !cli.skip.contains(part);
         let runner = Runner::read(wanted(&Part::Toolchain) || wanted(&Part::Deps))?;
@@ -130,7 +143,7 @@ fn run(cli: &Cli, start: Instant) -> Result<(), u8> {
     };
     let (runner, sha, wants) = prepare().map_err(|f: Failure| {
         eprintln!("ci-setup: {f}");
-        f.code()
+        f.kind
     })?;
     let code = Code {
         server: &runner.server,
@@ -141,30 +154,34 @@ fn run(cli: &Cli, start: Instant) -> Result<(), u8> {
         workspace: &runner.workspace,
         limits: Limits::from(start),
     };
-    ready(&runner, &code, &wants, start)?;
+    ready(&runner, &code, &wants, cli.cache_failure, start)?;
     eprintln!("ci-setup: ready ({:.2} s)", start.elapsed().as_secs_f64());
     Ok(())
 }
 
-/// Runs every part at the same time and to its end. The error is the exit code of the first that failed.
-fn ready(runner: &Runner, code: &Code<'_>, wants: &[Want<'_>], start: Instant) -> Result<(), u8> {
+/// Runs every part at the same time and to its end. The error is that of the first part that failed.
+fn ready(runner: &Runner, code: &Code<'_>, wants: &[Want<'_>], cache_failure: CacheFailure, start: Instant) -> Result<(), Kind> {
+    // The files the keys are made of come from the API, so the caches don't wait for the code.
+    let agent = download::agent();
+    let repo = Repo { agent: &agent, api: &runner.api, name: &runner.repo, sha: code.sha, token: runner.token.as_deref() };
+    // Both keys need this one, and whoever comes first reads it.
+    let toolchain_file = LazyLock::new(|| repo.file("rust-toolchain.toml"));
+    let toolchain_file = || toolchain_file.clone();
+
     thread::scope(|s| {
         let code_job = s.spawn(|| report("code", start, code.fetch().map(|()| ((), code.sha.to_owned()))));
-        // Needs no code on disk: the files the keys are made of come from the API.
-        let lookups = match lookups(runner, code.sha, wants) {
-            Ok(lookups) => lookups,
-            Err(f) => {
-                let keys = report("cache keys", start, Err(f));
-                return join(code_job).and(keys);
-            }
-        };
         let jobs: Vec<_> = wants
             .iter()
-            .zip(lookups)
-            .map(|(want, lookup)| {
+            .map(|want| {
+                let (repo, toolchain_file) = (&repo, &toolchain_file);
                 s.spawn(move || {
-                    let restored = report(want.part.name(), start, restore(runner, want, &lookup));
-                    (want, lookup, restored)
+                    let mut lookup = lookup(repo, want, toolchain_file);
+                    let restored = match &mut lookup {
+                        Ok(lookup) => restore(runner, want, lookup),
+                        Err(f) => Err(f.clone()),
+                    };
+                    let why = restored.as_ref().err().map(ToString::to_string).unwrap_or_default();
+                    (want, lookup.ok(), report(want.part.name(), start, restored), why)
                 })
             })
             .collect();
@@ -172,18 +189,23 @@ fn ready(runner: &Runner, code: &Code<'_>, wants: &[Want<'_>], start: Instant) -
         let checked_out = join(code_job);
         let mut result = checked_out;
         for job in jobs {
-            let (want, lookup, restored) = join(job);
+            let (want, lookup, restored, why) = join(job);
             let word = match restored {
                 Ok(Outcome::Hit) => "hit",
                 Ok(Outcome::Partial) => "partial",
                 Ok(Outcome::Miss) => "miss",
                 Err(_) => "failed",
             };
-            result = result.and(restored.map(drop));
-            if want.part == Part::Toolchain && word == "miss" && checked_out.is_ok() {
+            let go_on = cache_failure == CacheFailure::Warn && restored.is_err_and(Kind::leaves_a_miss);
+            if go_on {
+                warn(&format!("no {} cache: {why}", want.part.name()));
+            } else {
+                result = result.and(restored.map(drop));
+            }
+            if want.part == Part::Toolchain && (go_on || word == "miss") && checked_out.is_ok() {
                 result = result.and(report("toolchain", start, install(runner)));
             }
-            if let Err(f) = set_outputs(want, &lookup, word) {
+            if let Err(f) = set_outputs(want, lookup.as_ref(), word) {
                 result = result.and(report("outputs", start, Err(f)));
             }
         }
@@ -191,8 +213,8 @@ fn ready(runner: &Runner, code: &Code<'_>, wants: &[Want<'_>], start: Instant) -
     })
 }
 
-/// Says how a part went, and turns a failure into its exit code.
-fn report<T>(part: &str, start: Instant, result: Result<(T, String), Failure>) -> Result<T, u8> {
+/// Says how a part went, and leaves only the kind of a failure.
+fn report<T>(part: &str, start: Instant, result: Result<(T, String), Failure>) -> Result<T, Kind> {
     let seconds = start.elapsed().as_secs_f64();
     match result {
         Ok((value, note)) => {
@@ -201,7 +223,7 @@ fn report<T>(part: &str, start: Instant, result: Result<(T, String), Failure>) -
         }
         Err(f) => {
             eprintln!("ci-setup: {part}: failed: {f} ({seconds:.2} s)");
-            Err(f.code())
+            Err(f.kind)
         }
     }
 }
@@ -210,41 +232,61 @@ fn join<T>(job: ScopedJoinHandle<'_, T>) -> T {
     job.join().unwrap_or_else(|panic| resume_unwind(panic))
 }
 
-/// Reads the files the keys are made of, both at once, and makes the keys.
-fn lookups(runner: &Runner, sha: &str, wants: &[Want<'_>]) -> Result<Vec<Lookup>, Failure> {
-    if wants.is_empty() {
-        return Ok(Vec::new());
-    }
-    let agent = download::agent();
-    let repo = Repo { agent: &agent, api: &runner.api, name: &runner.repo, sha, token: runner.token.as_deref() };
-    let deps = wants.iter().any(|w| w.part == Part::Deps);
-    let (toolchain, lockfile) = thread::scope(|s| {
-        let lockfile = s.spawn(|| if deps { repo.file("Cargo.lock") } else { Ok(Vec::new()) });
-        (repo.file("rust-toolchain.toml"), join(lockfile))
-    });
-    let (toolchain, lockfile) = (toolchain?, lockfile?);
-    let lookup = |want: &Want<'_>| {
-        let lines = plan::path_lines(want.path);
-        match want.part {
-            Part::Toolchain => plan::toolchain_lookup(&want.prefix, &lines, &toolchain),
-            Part::Deps => plan::deps_lookup(&want.prefix, &lines, &toolchain, &lockfile),
-        }
-    };
-    Ok(wants.iter().map(lookup).collect())
+/// Shows a warning on the run's page, where a green job's log would not be read.
+fn warn(what: &str) {
+    println!("::warning title=ci-setup::{}", what.replace('%', "%25"));
 }
 
-fn restore(runner: &Runner, want: &Want<'_>, lookup: &Lookup) -> Result<(Outcome, String), Failure> {
+/// Reads the files a key is made of, and makes the key.
+fn lookup(repo: &Repo<'_>, want: &Want<'_>, toolchain_file: &(impl Fn() -> Result<Vec<u8>, Failure> + Sync)) -> Result<Lookup, Failure> {
+    let lines = plan::path_lines(want.path);
+    match want.part {
+        Part::Toolchain => Ok(plan::toolchain_lookup(&want.prefix, &lines, &toolchain_file()?)),
+        Part::Deps => {
+            let (toolchain, inputs) = thread::scope(|s| {
+                let inputs = s.spawn(|| repo.inputs());
+                (toolchain_file(), join(inputs))
+            });
+            let (toolchain, inputs) = (toolchain?, inputs?);
+            if inputs.only_top {
+                eprintln!("ci-setup: deps: GitHub can't list this many files: only the top Cargo.toml and .cargo count in the key");
+            }
+            Ok(plan::deps_lookup(&want.prefix, &lines, &toolchain, &inputs.lockfile, &inputs.manifests))
+        }
+    }
+}
+
+/// Finds and unpacks an entry. Leaves the key to save under in `lookup`.
+fn restore(runner: &Runner, want: &Want<'_>, lookup: &mut Lookup) -> Result<(Outcome, String), Failure> {
     let agent = download::agent();
     let cache = Cache { agent: &agent, url: &runner.cache_url, token: &runner.cache_token };
-    let found = cache.find(lookup)?;
     // The service also takes a key as the start of a longer one, so look at what it found.
-    let exact = found.as_ref().is_some_and(|f| f.key.eq_ignore_ascii_case(&lookup.key));
-    let Some(found) = found.filter(|_| exact || lookup.fallback.is_some()) else {
+    let exact = |found: &Found, lookup: &Lookup| found.key.eq_ignore_ascii_case(&lookup.key);
+    let found = cache.find(lookup)?.filter(|found| exact(found, lookup) || !lookup.fallbacks.is_empty());
+    let Some(found) = found else {
         return Ok((Outcome::Miss, format!("miss: no cache for {}", lookup.key)));
     };
+    let is_exact = exact(&found, lookup);
+    let refused = match unpack(runner, want, &agent, &found) {
+        Ok(megabytes) if is_exact => return Ok((Outcome::Hit, format!("hit: {}, {megabytes} MB", found.key))),
+        Ok(megabytes) => return Ok((Outcome::Partial, format!("partial hit: {}, {megabytes} MB", found.key))),
+        // Another entry would do no better where the commit led a path into .git.
+        Err(f) if is_exact && f.kind.blames_the_entry() && clear_of_git(runner, want).is_ok() => f,
+        Err(f) => return Err(f),
+    };
 
+    // An entry is never overwritten, so a bad one stays. What replaced it has a key of its own.
+    *lookup = lookup.replacement(&var("GITHUB_RUN_ID").unwrap_or_default());
+    let Ok(Some(found)) = cache.find(lookup) else { return Err(refused) };
+    let megabytes = unpack(runner, want, &agent, &found)?;
+    warn(&format!("{refused}. Another entry replaces it, but every run still downloads this one first: delete it"));
+    Ok((Outcome::Hit, format!("hit: {}, {megabytes} MB, in place of a refused one: {refused}", found.key)))
+}
+
+/// Downloads an entry and moves it in place. Gives its size in megabytes.
+fn unpack(runner: &Runner, want: &Want<'_>, agent: &Agent, found: &Found) -> Result<u64, Failure> {
     let failed = |why| Failure::new(Kind::Cache, format!("downloading {}: {why}", found.key));
-    let download = Download::open(&agent, &found.url).map_err(failed)?;
+    let download = Download::open(agent, &found.url).map_err(failed)?;
     let (total, broke) = (download.total(), download.failed());
     let stage = Stage::unpack(download, &want.places, want.part.name()).map_err(|f| match broke.get() {
         Some(why) => failed(why.clone()),
@@ -262,18 +304,17 @@ fn restore(runner: &Runner, want: &Want<'_>, lookup: &Lookup) -> Result<(Outcome
         }
     }
     // Again: the commit that was checked out meanwhile can have brought a symlink to .git.
-    want.places.avoid(&gitdir::dirs(&runner.workspace), gitdir::real).map_err(|why| Failure::new(Kind::Outside, why))?;
+    clear_of_git(runner, want).map_err(|why| Failure::new(Kind::Outside, why))?;
     stage.commit()?;
-
-    let megabytes = total.div_ceil(1_000_000);
-    Ok(if exact {
-        (Outcome::Hit, format!("hit: {}, {megabytes} MB", found.key))
-    } else {
-        (Outcome::Partial, format!("partial hit: {}, {megabytes} MB", found.key))
-    })
+    Ok(total.div_ceil(1_000_000))
 }
 
-/// After a miss: installs what `rust-toolchain.toml` in the workspace names.
+/// Whether the paths to fill keep out of git's directories, with the symlinks that are there now.
+fn clear_of_git(runner: &Runner, want: &Want<'_>) -> Result<(), String> {
+    want.places.avoid(&gitdir::dirs(&runner.workspace), gitdir::real)
+}
+
+/// Without a cached one: installs what `rust-toolchain.toml` in the workspace names.
 fn install(runner: &Runner) -> Result<((), String), Failure> {
     let args = ["toolchain", "install"];
     let mut rustup = Command::new("rustup");
@@ -283,10 +324,10 @@ fn install(runner: &Runner) -> Result<((), String), Failure> {
     Ok(((), "installed by rustup".to_owned()))
 }
 
-/// Gives later steps what `actions/cache/save` needs to fill a miss.
-fn set_outputs(want: &Want<'_>, lookup: &Lookup, word: &str) -> Result<(), Failure> {
+/// Gives later steps what `actions/cache/save` needs to fill a miss. Without a lookup there is no key.
+fn set_outputs(want: &Want<'_>, lookup: Option<&Lookup>, word: &str) -> Result<(), Failure> {
     let Ok(file) = var("GITHUB_OUTPUT") else { return Ok(()) };
-    let (name, key) = (want.part.name(), &lookup.key);
+    let (name, key) = (want.part.name(), lookup.map_or("", |l| &l.key));
     let paths = plan::path_lines(want.path).join("\n");
     let text = format!("{name}={word}\n{name}-key={key}\n{name}-path<<END-OF-PATHS\n{paths}\nEND-OF-PATHS\n");
     let written = OpenOptions::new().append(true).create(true).open(&file).and_then(|mut f| f.write_all(text.as_bytes()));

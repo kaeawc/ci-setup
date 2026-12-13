@@ -30,22 +30,43 @@ pub(crate) fn path_lines(input: &str) -> Vec<&str> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Lookup {
     pub(crate) key: String,
-    /// An older entry whose key starts with this will do.
-    pub(crate) fallback: Option<String>,
+    /// The newest entry whose key starts with one of these will do, the first one's before the next one's.
+    pub(crate) fallbacks: Vec<String>,
     pub(crate) version: String,
+}
+
+impl Lookup {
+    /// What to ask for, and to save under, once the entry under `key` was refused. The service never
+    /// overwrites an entry, so each run that replaces it needs a key of its own.
+    pub(crate) fn replacement(&self, run: &str) -> Self {
+        let prefix = format!("{}-again-", self.key);
+        Self { key: format!("{prefix}{run}"), fallbacks: vec![prefix], version: self.version.clone() }
+    }
 }
 
 /// Only an exact match will do: another toolchain is no use.
 pub(crate) fn toolchain_lookup(prefix: &str, paths: &[&str], toolchain_file: &[u8]) -> Lookup {
-    Lookup { key: format!("{prefix}{}", hash_files(&[toolchain_file])), fallback: None, version: cache_version(paths) }
+    Lookup { key: format!("{prefix}{}", hash_files(&[toolchain_file])), fallbacks: Vec::new(), version: cache_version(paths) }
 }
 
-/// Falls back to an older lockfile's dependencies, but never to another toolchain's: cargo would build
-/// all of them again.
-pub(crate) fn deps_lookup(prefix: &str, paths: &[&str], toolchain_file: &[u8], lockfile: &[u8]) -> Lookup {
-    let toolchain = hash_files(&[toolchain_file]);
-    let fallback = format!("{prefix}{}-", &toolchain[..16]);
-    Lookup { key: format!("{fallback}{}", hash_files(&[lockfile])), fallback: Some(fallback), version: cache_version(paths) }
+/// `lockfile` and `manifests` say what those files are. Falls back to the same lockfile's dependencies, then
+/// to any, but never to another toolchain's: cargo would build all of them again.
+pub(crate) fn deps_lookup(prefix: &str, paths: &[&str], toolchain_file: &[u8], lockfile: &str, manifests: &str) -> Lookup {
+    let toolchain = format!("{prefix}{}-", &hash_files(&[toolchain_file])[..16]);
+    let locked = format!("{toolchain}{lockfile}-");
+    Lookup { key: format!("{locked}{manifests}"), fallbacks: vec![locked, toolchain], version: cache_version(paths) }
+}
+
+/// One hash for the files besides the lockfile that decide how cargo builds the dependencies: features and
+/// profiles in any `Cargo.toml`, and flags in any `.cargo/config.toml`. Takes every file's path and git's id.
+pub(crate) fn manifests<'a>(files: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let ends = |path: &str, name: &str| path.strip_suffix(name).is_some_and(|dir| dir.is_empty() || dir.ends_with('/'));
+    // `.cargo` alone is a directory, whose id stands for all that is in it.
+    let names = ["Cargo.toml", ".cargo/config.toml", ".cargo/config", ".cargo"];
+    let counts = |path: &str| names.iter().any(|name| ends(path, name));
+    let mut lines: Vec<_> = files.filter(|(path, _)| counts(path)).map(|(path, id)| format!("{path}\0{id}\n")).collect();
+    lines.sort_unstable();
+    hex(digest(&SHA256, lines.concat().as_bytes()).as_ref())[..16].to_owned()
 }
 
 /// The first and last byte of part `index`, or `None` past the end of `total` bytes.
@@ -97,14 +118,36 @@ mod tests {
     }
 
     #[test]
-    fn a_new_lockfile_falls_back_and_a_new_toolchain_does_not() {
-        let old = deps_lookup("deps-", &["target"], b"1.99", b"old");
-        let lock = deps_lookup("deps-", &["target"], b"1.99", b"new");
-        let toolchain = deps_lookup("deps-", &["target"], b"1.100", b"old");
-        assert_ne!(old.key, lock.key);
-        assert!(old.key.starts_with(lock.fallback.as_deref().unwrap()));
-        assert!(!old.key.starts_with(toolchain.fallback.as_deref().unwrap()));
-        assert_eq!(toolchain_lookup("t-", &["x"], b"1.99").fallback, None);
+    fn falls_back_to_the_nearest_but_not_to_another_toolchain() {
+        let key = |toolchain: &[u8], lock, manifests| deps_lookup("deps-", &["target"], toolchain, lock, manifests);
+        let old = key(b"1.99", "old", "old");
+        // Which fallbacks find `old`, in the order the service tries them.
+        let finds = |new: &Lookup| new.fallbacks.iter().map(|f| old.key.starts_with(f)).collect::<Vec<_>>();
+        for (new, found) in [
+            (key(b"1.99", "old", "new"), [true, true]),
+            (key(b"1.99", "new", "old"), [false, true]),
+            (key(b"1.100", "old", "old"), [false, false]),
+        ] {
+            assert_ne!(old.key, new.key);
+            assert_eq!(finds(&new), found, "{new:?}");
+        }
+        assert_eq!(toolchain_lookup("t-", &["x"], b"1.99").fallbacks.len(), 0);
+    }
+
+    #[test]
+    fn a_manifest_is_what_changes_how_cargo_builds() {
+        let hash = |files: &[(&str, &str)]| manifests(files.iter().copied());
+        let none = hash(&[]);
+        assert_eq!(none.len(), 16);
+        for path in ["Cargo.toml", "crates/a/Cargo.toml", ".cargo/config.toml", "a/.cargo/config", ".cargo"] {
+            assert_ne!(hash(&[(path, "1")]), none, "{path}");
+            assert_ne!(hash(&[(path, "1")]), hash(&[(path, "2")]), "{path}");
+        }
+        for path in ["README.md", "src/main.rs", "Cargo.lock", "NotCargo.toml", "Cargo.toml.orig", ".cargo/audit.toml", "x.cargo/config"] {
+            assert_eq!(hash(&[(path, "1")]), none, "{path}");
+        }
+        assert_eq!(hash(&[("a/Cargo.toml", "1"), ("b/Cargo.toml", "2")]), hash(&[("b/Cargo.toml", "2"), ("a/Cargo.toml", "1")]));
+        assert_ne!(hash(&[("a/Cargo.toml", "1"), ("b/Cargo.toml", "2")]), hash(&[("a/Cargo.toml", "2"), ("b/Cargo.toml", "1")]));
     }
 
     #[test]
