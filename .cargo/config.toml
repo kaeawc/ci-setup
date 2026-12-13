@@ -1,0 +1,4 @@
+[alias]
+c = "check --all-targets"
+lint = "clippy --all-targets -- -D warnings"
+t = "nextest run"

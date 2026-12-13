@@ -1,0 +1,9 @@
+[profile.default]
+slow-timeout = { period = "10s", terminate-after = 3 }
+leak-timeout = { period = "500ms", result = "fail" }
+
+[profile.ci]
+fail-fast = false
+# No retries: a retry hides a real bug.
+retries = 0
+failure-output = "immediate-final"
