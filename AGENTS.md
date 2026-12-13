@@ -65,8 +65,15 @@ the three SHA-256s from the release's `.sha256` files in `binary.json`. Users pi
 
 ## Main is red
 
-The run summary lists the merges it covers. Run the failed test alone at a commit in that range
-until you find the one that broke it, then fix forward:
+The run summary lists the merges it covers. Find the one that broke the test with
+[one-unit](https://github.com/kaeawc/one-unit), then fix forward. Name the test as nextest prints it:
+
+```bash
+one-unit test ci-setup::<target> <name> --range <last green sha>..<red sha>
+```
+
+If it passes here at every commit, such as a test that only fails on a runner, run it alone in CI, at a commit in that
+range:
 
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
