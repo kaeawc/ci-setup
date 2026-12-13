@@ -1,3 +1,107 @@
 # ci-setup
 
-Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dependency cache, at the same time.
+Gets a Rust CI job ready in one step. It does three things at the same time instead of one after another: fetches
+the code at a commit, restores the Rust toolchain that `rust-toolchain.toml` pins, and restores the dependency cache.
+
+**It has not run on GitHub yet.** It is tested against a server on one machine. The [`Try`](.github/workflows/try.yml)
+workflow runs it against the real cache service, beside the steps it replaces. Don't rely on it before that passes.
+
+```console
+ci-setup: code: 4566a52f57e22d15f1826df44918d9a5229d4f89 (0.11 s)
+ci-setup: toolchain: hit: toolchain-Linux-X64-ca46dc2f…, 143 MB (0.61 s)
+ci-setup: deps: hit: deps-Linux-X64-bench-ca46dc2f37b98696-d7134170…, 220 MB (1.26 s)
+ci-setup: ready (1.26 s)
+```
+
+(From `scripts/bench.py` on an Apple M3 Max, 2026-12-13, which serves real archives from the same machine: no
+network. Keys shortened here.)
+
+## Use
+
+It takes the place of `actions/checkout`, the toolchain's install or cache, and the restoring half of the dependency
+cache. Saving stays with `actions/cache/save`, in the job that should save:
+
+```yaml
+- uses: kaeawc/ci-setup@<commit> # the commit that pins the release, not the release's own tag
+  id: setup
+- run: cargo test --locked
+
+- if: github.event_name == 'push' && steps.setup.outputs.toolchain == 'miss'
+  uses: actions/cache/save@v6
+  with:
+    path: ${{ steps.setup.outputs.toolchain-path }}
+    key: ${{ steps.setup.outputs.toolchain-key }}
+- if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+  uses: actions/cache/save@v6
+  with:
+    path: ${{ steps.setup.outputs.deps-path }}
+    key: ${{ steps.setup.outputs.deps-key }}
+```
+
+It has to run as an action: GitHub gives the cache service's address and token only to actions. The action is one
+small JavaScript file without dependencies. It downloads the binary that `binary.json` pins, checks its SHA-256 and
+runs it.
+
+| Input | Default | |
+| --- | --- | --- |
+| `sha` | the run's commit | A full commit id. Not a branch: it could move halfway. |
+| `fetch-depth` | `1` | Commits of history. |
+| `skip` | | `toolchain`, `deps` or both: leave them out. |
+| `toolchain-prefix` | `toolchain-OS-ARCH-` | The key, up to the hash of `rust-toolchain.toml`, which is added. |
+| `toolchain-path` | `~/.rustup/toolchains/1.*` | |
+| `deps-prefix` | `deps-OS-ARCH-JOB-` | The key, up to the hashes of `rust-toolchain.toml` and `Cargo.lock`. Jobs of a matrix share the default. |
+| `deps-path` | cargo's registry and git caches, and `target` | One path a line. |
+| `token` | the job's | Needs `contents: read`. |
+
+Outputs: `toolchain` (`hit`, `miss`, `failed`), `deps` (`hit`, `partial`, `miss`, `failed`), and a `-key` and a
+`-path` for each.
+
+An entry is found only under the paths it was saved with, letter for letter. The toolchain's hash is the one
+`hashFiles('rust-toolchain.toml')` gives, so an entry that `actions/cache` saved under
+`toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}` for `~/.rustup/toolchains/1.*`
+has the key and version the defaults ask for.
+
+## What happens when
+
+- **No cache for the toolchain:** a miss, named in the log. `rustup toolchain install` runs as soon as the code is there.
+- **No cache for the dependencies:** a miss, named in the log. An older `Cargo.lock`'s entry for the same toolchain
+  is taken if there is one. Cargo downloads and builds what is missing.
+- **Anything else** fails the step with its own exit code, after the other parts have finished. With
+  `continue-on-error: true` a job can go on without its caches.
+
+An archive is unpacked beside its place and moved there once all of it has been read and its checksum holds, so a
+cut or corrupt one leaves nothing. It may write only to the paths it was saved for: an entry, a hard link or a symlink
+that leads elsewhere is refused.
+
+The token reaches git through its environment. It is not printed, not written to `.git/config` and not in a command's
+arguments, so a later step that pushes needs its own.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Ready. A miss is named. |
+| 1 | The action could not get the pinned binary |
+| 2 | Bad usage, or a variable GitHub sets is missing |
+| 3 | git could not fetch or check out the commit |
+| 4 | No `rust-toolchain.toml` or `Cargo.lock` at the commit, or the token can't read it |
+| 5 | The cache service or a download failed, after three tries |
+| 6 | An archive is cut short, corrupt, or has no `rustc` where a toolchain should be |
+| 7 | An archive names a path outside its own |
+| 8 | The toolchain was a miss, and rustup could not install it |
+| 9 | A disk error |
+
+After several failures it is the code's, then the toolchain's, then the dependencies'.
+
+## Limits
+
+- Made for github.com's hosted Linux (x86_64, arm64) and macOS (arm64) runners, outside containers. No Windows, no
+  GitHub Enterprise Server.
+- Code: one commit, detached. No submodules, no LFS, no sparse checkout.
+- `rust-toolchain.toml` and `Cargo.lock` are read at the top of the repository.
+- Pin a version, such as `1.99.1`: an entry for `stable` would never be refreshed.
+- It doesn't find `Swatinem/rust-cache`'s entries, and nothing trims `target` before it is saved, as rust-cache does.
+- A path can end in `*`, and has no other wildcards.
+- When both caches miss it saves little: rustup and cargo do the work.
+
+## License
+
+MIT or Apache-2.0, at your option.

@@ -2,12 +2,14 @@ name: CI
 
 # Pushes to main share one group that never cancels: while a run goes, the newest push waits and
 # replaces any older waiting one, so one run covers every merge since the last. A PR cancels its
-# own superseded runs. To find which commit broke one test, run it alone at a commit:
+# own superseded runs. release.yml calls this workflow too, in a group of its own. To find which
+# commit broke one test, run it alone at a commit:
 #   gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
   workflow_dispatch:
     inputs:
       job:
@@ -23,7 +25,7 @@ on:
         type: string
 
 concurrency:
-  group: ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -84,7 +86,7 @@ jobs:
       - run: cargo deny --locked check
       - run: cargo shear
       - run: actionlint
-      - run: zizmor --offline --quiet --min-severity medium .github/workflows
+      - run: zizmor --offline --quiet --min-severity medium .github/workflows action.yml
       - run: shellcheck scripts/*.sh
       - run: typos
 
@@ -105,7 +107,8 @@ jobs:
       - run: scripts/ci-result.sh
         env:
           NEEDS: ${{ toJSON(needs) }}
-          EVENT: ${{ github.event_name }}
+          # A release's own run has no range of merges to report.
+          EVENT: ${{ github.workflow == 'CI' && github.event_name || 'release' }}
           WORKFLOW: ci.yml
           REPO: ${{ github.repository }}
           SHA: ${{ inputs.ref || github.sha }}

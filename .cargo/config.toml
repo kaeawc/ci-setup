@@ -2,3 +2,11 @@
 c = "check --all-targets"
 lint = "clippy --all-targets -- -D warnings"
 t = "nextest run"
+
+# ring and zstd have C and assembly. The release builds on plain Ubuntu, which has no musl-gcc: gcc will
+# do, as long as it doesn't call glibc's checked memcpy, which musl doesn't have.
+[env]
+CC_aarch64_unknown_linux_musl = "gcc"
+CC_x86_64_unknown_linux_musl = "gcc"
+CFLAGS_aarch64_unknown_linux_musl = "-U_FORTIFY_SOURCE"
+CFLAGS_x86_64_unknown_linux_musl = "-U_FORTIFY_SOURCE"

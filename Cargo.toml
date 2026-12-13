@@ -6,10 +6,20 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/kaeawc/ci-setup"
-publish = false
+include = ["src/**", "README.md", "LICENSE-*"]
 
 [dependencies]
+# git takes the token as a basic authentication header. ureq uses this crate too.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
+# Only to give ureq the ring provider: ureq's own `rustls` feature brings aws-lc.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The cache service speaks JSON; `Value` is enough, so no serde derive.
+serde_json = { version = "1", default-features = false, features = ["std"] }
+tar = { version = "0.4.46", default-features = false }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+zstd = { version = "0.14", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

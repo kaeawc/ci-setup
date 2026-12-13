@@ -5,13 +5,23 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-app
 yanked = "deny"
 
 [licenses]
-allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",         # zstd
+    "BSD-3-Clause",         # zstd, subtle
+    "CDLA-Permissive-2.0",  # webpki-roots: Mozilla's certificates
+    "ISC",                  # ring, rustls-webpki
+    "MIT",
+    "Unicode-3.0",
+]
 unused-allowed-license = "allow"
 
 [bans]
 # One version of every crate. Skip one only for a duplicate we can't control, with a reason.
 multiple-versions = "deny"
 wildcards = "deny"
+# TLS stays on ring: aws-lc is a large C build.
+deny = ["aws-lc-rs", "aws-lc-sys"]
 
 [sources]
 unknown-registry = "deny"

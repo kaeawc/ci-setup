@@ -1,0 +1,203 @@
+name: Release
+
+# A push to main whose Cargo.toml version has no `v<version>` tag is a release: build the binaries,
+# create the GitHub release, publish to crates.io. Any other push stops after `plan`. A pull
+# request that touches this file, and a manual run, build everything and publish nothing.
+#
+# Nothing is published unless CI passes at this commit. It runs here, because main's own CI run can
+# be replaced by a newer push's. A fix for a failed release has to touch one of the paths below.
+#
+# crates.io uses trusted publishing: no stored token. Trusted publishing can't create a crate, so
+# the first version is published by hand; until then the crates-io job only warns.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, .github/workflows/release.yml]
+  pull_request:
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+
+# Releases queue and are never cancelled halfway; a pull request cancels its own older runs.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      name: ${{ steps.plan.outputs.name }}
+      version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          package=$(RUSTUP_TOOLCHAIN=stable cargo metadata --no-deps --format-version 1 | jq -c '.packages[0]')
+          name=$(jq -r .name <<<"$package")
+          version=$(jq -r .version <<<"$package")
+          # Fails on an API error, rather than reading it as "no such tag".
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" \
+            --jq "any(.[]; .ref == \"refs/tags/v$version\")")
+          release=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$tagged" == false ]]; then release=true; fi
+          build=$release
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then build=true; fi
+          echo "$name $version: tagged=$tagged build=$build release=$release" | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "name=$name"
+            echo "version=$version"
+            echo "build=$build"
+            echo "release=$release"
+          } >>"$GITHUB_OUTPUT"
+
+  # Not named `ci`: skipped, it would pass for the required check of that name.
+  checks:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      NAME: ${{ needs.plan.outputs.name }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      # The name cargo-binstall looks for without any configuration.
+      - name: Package
+        run: |
+          set -euo pipefail
+          "target/$TARGET/release/$NAME" --version
+          mkdir dist
+          archive="$NAME-$TARGET-v$VERSION.tar.gz"
+          tar -czf "dist/$archive" -C "target/$TARGET/release" "$NAME"
+          cd dist
+          shasum -a 256 "$archive" >"$archive.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 14
+
+  # The crate as crates.io users get it, built from its .crate.
+  package:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo package --locked
+
+  release:
+    needs: [plan, checks, build, package]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.plan.outputs.version }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+
+  crates-io:
+    needs: [plan, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      NAME: ${{ needs.plan.outputs.name }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      CRATES_API: https://crates.io/api/v1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      # A rerun of a published version does nothing.
+      - name: Publish
+        run: |
+          set -euo pipefail
+          ua="$NAME-release (github.com/$GITHUB_REPOSITORY)"
+          status=$(curl -sS -o crate.json -w '%{http_code}' -A "$ua" "$CRATES_API/crates/$NAME")
+          case "$status" in
+            404)
+              echo "::warning::$NAME isn't on crates.io yet: publish the first version by hand, then add the trusted publisher"
+              exit 0
+              ;;
+            200) ;;
+            *)
+              echo "::error::crates.io answered $status for $NAME"
+              exit 1
+              ;;
+          esac
+          if jq -e --arg v "$VERSION" 'any(.versions[]; .num == $v)' crate.json >/dev/null; then
+            echo "$NAME $VERSION is already on crates.io"
+            exit 0
+          fi
+          rm crate.json
+          jwt=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=crates.io" | jq -r .value)
+          echo "::add-mask::$jwt"
+          token=$(JWT="$jwt" jq -n '{jwt: env.JWT}' | curl -sS --fail-with-body -A "$ua" \
+            -H 'Content-Type: application/json' --data @- "$CRATES_API/trusted_publishing/tokens" | jq -r .token)
+          if [[ -z "$token" || "$token" == null ]]; then
+            echo "::error::crates.io issued no token: is the trusted publisher (this repo, release.yml, crates-io) set?"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          revoke() {
+            curl -fsS -A "$ua" -X DELETE -H "Authorization: Bearer $token" "$CRATES_API/trusted_publishing/tokens" >/dev/null ||
+              echo "::warning::could not revoke the crates.io token; it expires on its own within 30 minutes"
+          }
+          trap revoke EXIT
+          CARGO_REGISTRY_TOKEN="$token" cargo publish --locked

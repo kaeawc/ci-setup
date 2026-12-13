@@ -1,10 +1,356 @@
-//! Runs the built binary the way CI does.
+//! Runs the built binary the way the action does, against a GitHub on this machine.
 
+mod fake;
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::Path;
 use std::process::Command;
+
+use fake::{CACHE_TOKEN, Job, Network, Ran, TOKEN};
+
+/// What `hashFiles()` gives for the repository's `rust-toolchain.toml` and `Cargo.lock`.
+const TOOLCHAIN_KEY: &str = "toolchain-Linux-X64-59fc0fdc20fe49ef0eb767dc8eefccf04f345fecf666401e0dd3b4784c0de17d";
+const DEPS_KEY: &str = "deps-Linux-X64-test-59fc0fdc20fe49ef-9a8aff2911d1e66512423150fde438c19370f8db18703476e0a18ebcc5c9adcf";
+const OLD_DEPS_KEY: &str = "deps-Linux-X64-test-59fc0fdc20fe49ef-an-older-lockfile";
+const RUSTC: &str = "../../../.rustup/toolchains/1.99.1-x/bin/rustc";
+
+enum Item<'a> {
+    File(&'a str, &'a [u8]),
+    Dir(&'a str),
+    Symlink(&'a str, &'a str),
+    Hardlink(&'a str, &'a str),
+}
+
+/// A tar.zst as GNU tar writes it for actions/cache: names as they are, `..` and all.
+fn archive(items: &[Item<'_>]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for item in items {
+        let mut header = tar::Header::new_ustar();
+        let (name, kind, link, data): (_, _, _, &[u8]) = match item {
+            Item::File(name, data) => (name, tar::EntryType::Regular, "", data),
+            Item::Dir(name) => (name, tar::EntryType::Directory, "", b""),
+            Item::Symlink(name, target) => (name, tar::EntryType::Symlink, *target, b""),
+            Item::Hardlink(name, target) => (name, tar::EntryType::Link, *target, b""),
+        };
+        // `set_path` refuses `..`.
+        let ustar = header.as_ustar_mut().expect("ustar");
+        ustar.name[..name.len()].copy_from_slice(name.as_bytes());
+        ustar.linkname[..link.len()].copy_from_slice(link.as_bytes());
+        header.set_entry_type(kind);
+        header.set_mode(0o755);
+        header.set_mtime(1_700_000_000);
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        tar.append_pax_extensions([("mtime", b"1700000000.25".as_slice())]).expect("append");
+        tar.append(&header, data).expect("append");
+    }
+    let tar = tar.into_inner().expect("tar");
+    let mut zstd = zstd::Encoder::new(Vec::new(), 3).expect("zstd");
+    zstd.include_checksum(true).expect("checksum");
+    std::io::Write::write_all(&mut zstd, &tar).expect("compress");
+    zstd.finish().expect("compress")
+}
+
+fn toolchain() -> Vec<u8> {
+    archive(&[Item::File(RUSTC, b"rustc")])
+}
+
+/// Bytes zstd can't shrink, so that an archive takes several parts.
+fn noise(length: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.to_le_bytes()
+    };
+    std::iter::repeat_with(&mut next).flatten().take(length).collect()
+}
+
+/// `assert_eq!` would print megabytes.
+#[track_caller]
+fn same(file: &Path, bytes: &[u8]) {
+    let equal = fs::read(file).expect("read") == bytes;
+    assert!(equal, "{} differs", file.display());
+}
+
+/// Nothing from a failed restore is left: no toolchain, and no half-written one.
+#[track_caller]
+fn no_toolchain(job: &Job) {
+    let left: Vec<_> = fs::read_dir(job.toolchain()).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
 
 #[test]
 fn prints_its_version() {
     let out = Command::new(env!("CARGO_BIN_EXE_ci-setup")).arg("--version").output().expect("run ci-setup");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), concat!("ci-setup ", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn restores_everything() {
+    let job = Job::new("everything");
+    let big = noise(9 << 20);
+    let deps = archive(&[
+        Item::Dir("target"),
+        Item::File("target/deps/libbig.rlib", &big),
+        Item::Hardlink("target/libbig.rlib", "target/deps/libbig.rlib"),
+        Item::Symlink("target/newest", "deps/libbig.rlib"),
+        Item::File("../../../.cargo/registry/index/x/config.json", b"{}"),
+    ]);
+    job.cache(TOOLCHAIN_KEY, toolchain(), Network::Good);
+    job.cache(DEPS_KEY, deps, Network::Good);
+    job.run(&[]).expect(
+        0,
+        &[
+            &format!("code: {}", job.sha),
+            &format!("toolchain: hit: {TOOLCHAIN_KEY}, 1 MB"),
+            &format!("deps: hit: {DEPS_KEY}, 10 MB"),
+            "ready",
+        ],
+    );
+
+    assert_eq!(fs::read_to_string(job.workspace.join("Cargo.lock")).expect("the code"), "lock 1");
+    let rustc = job.toolchain().join("1.99.1-x/bin/rustc").metadata().expect("rustc");
+    assert_eq!((rustc.permissions().mode() & 0o777, rustc.mtime(), rustc.mtime_nsec()), (0o755, 1_700_000_000, 250_000_000));
+    let target = job.workspace.join("target");
+    same(&target.join("newest"), &big);
+    assert_eq!(target.join("libbig.rlib").metadata().expect("file").nlink(), 2);
+    assert_eq!(target.metadata().expect("directory").mtime(), 1_700_000_000);
+    assert!(job.home.join(".cargo/registry/index/x/config.json").is_file());
+    assert_eq!(fs::read_dir(&job.workspace).expect("list").count(), 4, "a staging directory is left");
+    assert!(!job.home.join("rustup.log").exists());
+    assert_eq!(
+        job.outputs(),
+        format!(
+            "toolchain=hit\ntoolchain-key={TOOLCHAIN_KEY}\ntoolchain-path<<END-OF-PATHS\n~/.rustup/toolchains/1.*\nEND-OF-PATHS\n\
+             deps=hit\ndeps-key={DEPS_KEY}\ndeps-path<<END-OF-PATHS\n~/.cargo/registry/index\n~/.cargo/registry/cache\n\
+             ~/.cargo/git/db\ntarget\nEND-OF-PATHS\n"
+        )
+    );
+}
+
+#[test]
+fn a_miss_is_named_and_rustup_installs() {
+    let job = Job::new("miss");
+    // The service finds this: a longer key that starts with ours. It isn't ours.
+    job.cache(&format!("{TOOLCHAIN_KEY}-other"), toolchain(), Network::Good);
+    job.run(&[]).expect(
+        0,
+        &[
+            &format!("toolchain: miss: no cache for {TOOLCHAIN_KEY}"),
+            "toolchain: installed by rustup",
+            &format!("deps: miss: no cache for {DEPS_KEY}"),
+        ],
+    );
+    let log = fs::read_to_string(job.home.join("rustup.log")).expect("rustup ran");
+    assert!(log.trim_end().ends_with("work/app/app: toolchain install"), "{log}");
+    assert!(job.outputs().contains("toolchain=miss\n") && job.outputs().contains("deps=miss\n"), "{}", job.outputs());
+
+    job.program("rustup", "echo no network >&2; exit 1");
+    job.run(&[]).expect(8, &["toolchain: failed: rustup toolchain: exit status: 1: no network"]);
+}
+
+#[test]
+fn an_older_lockfiles_dependencies_will_do() {
+    let job = Job::new("partial");
+    job.cache(OLD_DEPS_KEY, archive(&[Item::File("target/old", b"old")]), Network::Good);
+    job.run(&["--skip", "toolchain"]).expect(0, &[&format!("deps: partial hit: {OLD_DEPS_KEY}")]);
+    assert!(job.outputs().starts_with(&format!("deps=partial\ndeps-key={DEPS_KEY}\n")));
+    assert!(job.workspace.join("target/old").is_file());
+}
+
+#[test]
+fn fills_directories_that_exist() {
+    let job = Job::new("merge");
+    let bin = job.home.join(".cargo/bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    fs::write(bin.join("rustup"), "kept").expect("write");
+    fs::write(bin.join("tool"), "old").expect("write");
+    job.cache(DEPS_KEY, archive(&[Item::File("../../../.cargo/bin/tool", b"new")]), Network::Good);
+    job.run(&["--skip", "toolchain", "--deps-path", "~/.cargo/bin"]).expect(0, &["deps: hit"]);
+    let read = |name| fs::read_to_string(bin.join(name)).expect("read");
+    assert_eq!((read("rustup"), read("tool")), ("kept".to_owned(), "new".to_owned()));
+}
+
+#[test]
+fn a_part_that_fails_once_is_fetched_again() {
+    let job = Job::new("retry");
+    let big = noise(9 << 20);
+    job.cache(TOOLCHAIN_KEY, archive(&[Item::File(RUSTC, &big)]), Network::FailsOnce);
+    job.run(&["--skip", "deps"]).expect(0, &["toolchain: hit"]);
+    same(&job.toolchain().join("1.99.1-x/bin/rustc"), &big);
+}
+
+#[test]
+fn a_download_that_dies_leaves_no_toolchain() {
+    let job = Job::new("dies");
+    job.cache(TOOLCHAIN_KEY, archive(&[Item::File(RUSTC, &noise(9 << 20))]), Network::Dies);
+    job.run(&["--skip", "deps"]).expect(5, &["toolchain: failed: downloading", "the connection ended after 0 of 4194304 bytes, 3 times"]);
+    no_toolchain(&job);
+    assert!(job.workspace.join("Cargo.lock").is_file(), "the code is there all the same");
+    assert!(job.outputs().contains("toolchain=failed\n"));
+    assert!(!job.home.join("rustup.log").exists(), "a failure is not a miss");
+}
+
+#[test]
+fn a_damaged_archive_leaves_no_toolchain() {
+    let good = archive(&[Item::File(RUSTC, b"rustc"), Item::File("../../../.rustup/toolchains/1.99.1-x/lib/std", &noise(5 << 20))]);
+    let mut flipped = good.clone();
+    let middle = flipped.len() / 2;
+    flipped[middle] ^= 1;
+    let cases = [
+        ("cut short", good[..good.len() - 1000].to_vec()),
+        ("cut at the end", good[..good.len() - 1].to_vec()),
+        ("flipped", flipped),
+        ("not zstd", b"<html>Service unavailable</html>".to_vec()),
+        ("empty", archive(&[])),
+        ("no rustc", archive(&[Item::File("../../../.rustup/toolchains/1.99.1-x/lib/std", b"")])),
+    ];
+    for (name, bytes) in cases {
+        let job = Job::new("damaged");
+        job.cache(TOOLCHAIN_KEY, bytes, Network::Good);
+        let ran = job.run(&["--skip", "deps"]);
+        assert_eq!(ran.code, Some(6), "{name}: {}", ran.said);
+        ran.expect(6, &[&format!("toolchain: failed: unpacking {TOOLCHAIN_KEY}: ")]);
+        no_toolchain(&job);
+    }
+}
+
+#[test]
+fn an_archive_stays_in_its_places() {
+    let cases: [(&str, &[Item<'_>]); 8] = [
+        ("a hook", &[Item::File(".git/hooks/post-checkout", b"x")]),
+        ("the home", &[Item::File("../../../.ssh/authorized_keys", b"x")]),
+        ("an absolute path", &[Item::File("/etc/ci-setup", b"x")]),
+        ("up from inside", &[Item::File("target/../src/main.rs", b"x")]),
+        ("a symlink out", &[Item::Symlink("target/out", "../../../../.ssh")]),
+        ("a file through a symlink", &[Item::Symlink("target/out", "deps"), Item::File("target/out/x", b"x")]),
+        ("a directory over a symlink", &[Item::Symlink("target/out", "deps"), Item::Dir("target/out")]),
+        ("a hard link out", &[Item::Hardlink("target/key", "../../../.ssh/id")]),
+    ];
+    for (name, items) in cases {
+        let job = Job::new("outside");
+        fs::create_dir_all(job.home.join(".ssh")).expect("mkdir");
+        fs::write(job.home.join(".ssh/id"), "secret").expect("write");
+        job.cache(DEPS_KEY, archive(items), Network::Good);
+        let ran = job.run(&["--skip", "toolchain"]);
+        assert_eq!(ran.code, Some(7), "{name}: {}", ran.said);
+        ran.expect(7, &["deps: failed: unpacking", "outside the paths it may fill"]);
+        assert!(!job.workspace.join("target").exists(), "{name}");
+        assert_eq!(fs::read_dir(job.home.join(".ssh")).expect("list").count(), 1, "{name}");
+    }
+}
+
+#[test]
+fn does_not_unpack_through_a_symlink_in_the_workspace() {
+    let job = Job::new("linked");
+    let elsewhere = job.home.join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("mkdir");
+    fs::create_dir_all(&job.workspace).expect("mkdir");
+    symlink(&elsewhere, job.workspace.join("target")).expect("link");
+    job.cache(DEPS_KEY, archive(&[Item::File("target/x", b"x")]), Network::Good);
+    job.run(&["--skip", "toolchain"]).expect(9, &["deps: failed:"]);
+    assert_eq!(fs::read_dir(&elsewhere).expect("list").count(), 0);
+}
+
+#[test]
+fn the_cache_service_being_down_is_not_a_miss() {
+    let job = Job::new("down");
+    job.server.lock().expect("lock").service_down = true;
+    job.run(&[]).expect(5, &["toolchain: failed: looking up", "deps: failed: looking up", "the server answered 500, 3 times", "code: "]);
+    assert!(job.workspace.join("Cargo.lock").is_file());
+    assert!(!job.home.join("rustup.log").exists());
+}
+
+#[test]
+fn names_a_key_file_or_commit_that_is_not_there() {
+    let job = Job::new("absent");
+    let sha = "0".repeat(40);
+    job.run(&["--skip", "toolchain", "--skip", "deps", "--sha", &sha]).expect(3, &["code: failed: git fetch: exit status: 128"]);
+    // Both fail: the code comes first.
+    job.run(&["--sha", &sha]).expect(3, &["code: failed", "cache keys: failed: rust-toolchain.toml at 0000"]);
+
+    job.server.lock().expect("lock").files.remove(&format!("Cargo.lock?ref={}", job.sha));
+    job.run(&[]).expect(4, &["code: ", "cache keys: failed: Cargo.lock at"]);
+    job.run(&["--skip", "deps"]).expect(0, &["toolchain: installed by rustup"]);
+}
+
+#[test]
+fn a_disk_error_is_its_own() {
+    let job = Job::new("disk");
+    fs::create_dir_all(job.home.join(".rustup")).expect("mkdir");
+    fs::write(job.toolchain(), "a file where the directory goes").expect("write");
+    job.cache(TOOLCHAIN_KEY, toolchain(), Network::Good);
+    job.run(&["--skip", "deps"]).expect(9, &["toolchain: failed:"]);
+}
+
+#[test]
+fn bad_usage_touches_nothing() {
+    let job = Job::new("usage");
+    job.run(&["--sha", "main"]).expect(2, &["\"main\" is not a full commit id"]);
+    job.run(&["--fetch-depth", "0"]).expect(2, &["fetch-depth"]);
+    job.run(&["--deps-path", " \n"]).expect(2, &["no path for deps"]);
+    job.run(&["--deps-path", "**/target"]).expect(2, &["**/target"]);
+    let without = |name: &str, args: &[&str]| Ran::new(job.command(args).env_remove(name).output().expect("run ci-setup"));
+    without("ACTIONS_RUNTIME_TOKEN", &[]).expect(2, &["$ACTIONS_RUNTIME_TOKEN is not set"]);
+    without("GITHUB_WORKSPACE", &[]).expect(2, &["$GITHUB_WORKSPACE is not set"]);
+    assert!(!job.workspace.exists());
+    // Only the caches need the cache service.
+    without("ACTIONS_RUNTIME_TOKEN", &["--skip", "toolchain", "--skip", "deps"]).expect(0, &["ready"]);
+}
+
+#[test]
+fn keeps_the_token_out_of_arguments_and_files() {
+    // printf 'x-access-token:ghs_code-token' | base64
+    let encoded = "eC1hY2Nlc3MtdG9rZW46Z2hzX2NvZGUtdG9rZW4=";
+    let job = Job::new("token");
+    job.run(&["--skip", "toolchain", "--skip", "deps"]).expect(0, &[]);
+    let config = fs::read_to_string(job.workspace.join(".git/config")).expect("config");
+    assert!(!config.contains(TOKEN) && !config.contains(encoded) && !config.contains("extraheader"), "{config}");
+
+    job.program("git", "echo \"$*\" >>\"$HOME/args\"; env >\"$HOME/env\"");
+    job.run(&["--skip", "toolchain", "--skip", "deps"]).expect(0, &[]);
+    let read = |name| fs::read_to_string(job.home.join(name)).expect("git ran");
+    assert!(read("args").contains("fetch") && !read("args").contains(TOKEN) && !read("args").contains(encoded));
+    let env = read("env");
+    assert!(env.contains(&format!("GIT_CONFIG_VALUE_0=AUTHORIZATION: basic {encoded}")), "{env}");
+    assert!(!env.contains(CACHE_TOKEN) && !env.contains(TOKEN), "git gets only what it needs: {env}");
+}
+
+#[test]
+fn the_action_runs_the_pinned_binary() {
+    let job = Job::new("action");
+    job.cache(TOOLCHAIN_KEY, toolchain(), Network::Good);
+    let inputs = [("fetch-depth", "1"), ("skip", "deps"), ("toolchain-path", "~/.rustup/toolchains/1.*\n"), ("sha", "")];
+    job.action(None, &inputs).expect(0, &["toolchain: hit", "ready"]);
+    assert!(job.toolchain().join("1.99.1-x/bin/rustc").is_file() && job.workspace.join("Cargo.lock").is_file());
+
+    // The binary's own exit code, and an annotation.
+    job.action(None, &[("sha", "main")]).expect(2, &["is not a full commit id", "::error title=ci-setup::exit code 2"]);
+}
+
+#[test]
+fn the_action_runs_nothing_else() {
+    let job = Job::new("pin");
+    job.action(Some(&"0".repeat(64)), &[]).expect(1, &["::error title=ci-setup::", "not the pinned 0000"]);
+    job.action(Some(""), &[]).expect(1, &["binary.json pins no release for"]);
+    assert!(!job.workspace.exists());
+}
+
+#[test]
+fn asks_for_what_actions_cache_saved() {
+    let job = Job::new("asks");
+    job.run(&["--skip", "deps"]).expect(0, &[]);
+    let asked = job.server.lock().expect("lock").asked.clone();
+    assert_eq!(
+        asked,
+        [serde_json::json!({
+            "key": TOOLCHAIN_KEY,
+            "restore_keys": [],
+            "version": "cbf632414662b166cf570a48f20a2f6a8a3aa56bc47a259c1d079fdd9574ea6a",
+        })]
+    );
 }

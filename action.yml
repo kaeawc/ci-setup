@@ -1,0 +1,46 @@
+name: ci-setup
+description: The code, the pinned Rust toolchain and the dependency cache, at the same time.
+branding:
+  icon: zap
+  color: orange
+inputs:
+  sha:
+    description: The full commit id to check out. Empty means the run's.
+  fetch-depth:
+    description: How many commits of history to fetch.
+    default: "1"
+  skip:
+    description: Parts to leave out, `toolchain` and `deps`.
+  toolchain-prefix:
+    description: The toolchain's cache key without the hash at its end. Empty means toolchain-OS-ARCH-.
+  toolchain-path:
+    description: What the toolchain was saved from, written as it was for actions/cache.
+    default: ~/.rustup/toolchains/1.*
+  deps-prefix:
+    description: The dependencies' cache key without the hashes at its end. Empty means deps-OS-ARCH-JOB-.
+  deps-path:
+    description: What the dependencies were saved from, one path a line, written as for actions/cache.
+    default: |
+      ~/.cargo/registry/index
+      ~/.cargo/registry/cache
+      ~/.cargo/git/db
+      target
+  token:
+    description: Reads the repository. Goes to git and the API only, and is not stored.
+    default: ${{ github.token }}
+outputs:
+  toolchain:
+    description: hit, miss or failed. Empty when left out.
+  toolchain-key:
+    description: The key to save the toolchain under after a miss.
+  toolchain-path:
+    description: The paths to save with it.
+  deps:
+    description: hit, partial (an older Cargo.lock's), miss or failed. Empty when left out.
+  deps-key:
+    description: The key to save the dependencies under after a miss or a partial hit.
+  deps-path:
+    description: The paths to save with it.
+runs:
+  using: node24
+  main: index.js
