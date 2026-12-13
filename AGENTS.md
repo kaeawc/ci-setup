@@ -20,6 +20,7 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   and node.
 - `scripts/bench.py`: times it against the same work one after another, from a server on this machine.
 - `.github/workflows/try.yml`: by hand, the same against GitHub's own cache service.
+- `.github/workflows/action-tag.yml`, `scripts/action-tag.sh`: tag the commit that pins a release's binaries.
 
 The exit codes are the interface. A miss is an answer and 0; everything else that isn't done is an error with its
 own code. Add a case to `tests/cli.rs` for each.
@@ -51,7 +52,8 @@ Merging a version change publishes it. Do it without asking once the version is 
 [RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes.
 
 Here a release takes a second pull request, because the action can only pin a release that exists: put the version and
-the three SHA-256s from the release's `.sha256` files in `binary.json`. Users pin that commit.
+the three SHA-256s from the release's `.sha256` files in `binary.json`. Merging it tags that commit `action/v<version>`
+(`action-tag.yml`), and users pin that one. Check that the tag is there.
 
 ## Main is red
 
