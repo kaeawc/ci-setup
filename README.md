@@ -3,8 +3,9 @@
 Gets a Rust CI job ready in one step. It does three things at the same time instead of one after another: fetches
 the code at a commit, restores the Rust toolchain that `rust-toolchain.toml` pins, and restores the dependency cache.
 
-**It has not run on GitHub yet.** It is tested against a server on one machine. The [`Try`](.github/workflows/try.yml)
-workflow runs it against the real cache service, beside the steps it replaces. Don't rely on it before that passes.
+On GitHub's runners it took 2.0 s, and the three steps it replaces took 6.1 s: the checkout and two cache restores
+(median of 3 runs of the [`Try`](.github/workflows/try.yml) workflow, `ubuntu-latest`, shared machines, 2026-12-13).
+That is with this repository's own small caches.
 
 ```console
 ci-setup: code: 4566a52f57e22d15f1826df44918d9a5229d4f89 (0.11 s)

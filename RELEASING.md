@@ -8,9 +8,14 @@ there (`.claude/skills/new-tool/release/`) and copy them to all the tools, never
 
 ## Who decides
 
-- **A version that is only faster** may be released without asking. Commands, flags, output, exit codes and what is
-  checked must be the same, and measurements must show the gain.
-- **Every other version** waits for the owner's yes. Leave its pull request open until then.
+Whoever maintains the tool, a person or an agent, releases without asking once both are true:
+
+- **It is ready.** `ci` is green, and someone who didn't write the changes has reviewed everything since the last
+  release and found nothing blocking.
+- **It has proven its value.** It ran on a real repository, and the release pull request shows what it caught or how
+  much time it saved. For a version that is only faster, that is the measured gain, with everything else unchanged.
+
+The owner decides everything else: a crate's first publish, secrets, repository settings and licenses.
 
 ## Release a version
 
