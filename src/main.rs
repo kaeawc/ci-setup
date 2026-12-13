@@ -7,13 +7,14 @@ mod gitdir;
 mod github;
 mod place;
 mod plan;
+mod prune;
 mod say;
 mod unpack;
 
 use std::env;
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write as _};
 use std::panic::resume_unwind;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -21,7 +22,7 @@ use std::sync::LazyLock;
 use std::thread::{self, ScopedJoinHandle};
 use std::time::Instant;
 
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use ureq::Agent;
 
 use code::{Code, Limits};
@@ -41,7 +42,7 @@ use unpack::Stage;
                   Exit codes: 0 ready (a cache that missed is named), 2 bad usage, 3 git failed, 4 no \
                   rust-toolchain.toml or Cargo.lock at the commit, 5 GitHub's API, the cache service or a download failed, \
                   6 a damaged archive, 7 an archive that names a path outside its own, 8 rustup failed, 9 a disk \
-                  error. After several failures it is the code's, then the toolchain's, then the dependencies'. With \
+                  error, 10 `prune` found no usable cargo messages and deleted nothing. After several failures it is the code's, then the toolchain's, then the dependencies'. With \
                   --cache-failure warn, 5, 6 and 7 are a warning and 0."
 )]
 struct Cli {
@@ -70,6 +71,27 @@ struct Cli {
     /// as after a miss.
     #[arg(long, value_name = "WHAT", default_value = "fail")]
     cache_failure: CacheFailure,
+    #[command(subcommand)]
+    command: Option<Step>,
+}
+
+/// What else it does, after the build and before the cache is saved.
+#[derive(Subcommand)]
+enum Step {
+    /// Deletes from a profile's directory in `target` what the build doesn't use, so that an entry saved after a
+    /// `partial` hit doesn't keep the crates of older profiles, features and lockfiles.
+    Prune(Prune),
+}
+
+#[derive(Args)]
+struct Prune {
+    /// A profile's directory, such as `target/debug`. Repeatable: give those the job built.
+    #[arg(long, value_name = "DIR", default_value = "target/debug")]
+    profile_dir: Vec<PathBuf>,
+    /// What each cargo command of the job prints when run again with `--message-format=json`; `-` or none is
+    /// stdin. A file is a command, and what any of them uses stays.
+    #[arg(value_name = "MESSAGES")]
+    messages: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -123,10 +145,43 @@ struct Want<'a> {
 }
 
 fn main() -> ExitCode {
-    match run(&Cli::parse(), Instant::now()) {
+    let cli = Cli::parse();
+    let result = match &cli.command {
+        Some(Step::Prune(prune)) => prune_target(prune),
+        None => run(&cli, Instant::now()),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(kind) => ExitCode::from(kind as u8),
     }
+}
+
+/// Reads every command's messages first, and deletes only when all of them and all directories were understood.
+fn prune_target(prune: &Prune) -> Result<(), Kind> {
+    let steps = || {
+        let mut used = prune::Used::default();
+        let stdin = [PathBuf::from("-")];
+        for path in if prune.messages.is_empty() { &stdin[..] } else { &prune.messages[..] } {
+            let name = path.display().to_string();
+            used.extend(if name == "-" {
+                prune::used("stdin", io::stdin().lock())?
+            } else {
+                let file = File::open(path).map_err(|e| Failure::new(Kind::Prune, format!("{name}: {e}: nothing was deleted")))?;
+                prune::used(&name, io::BufReader::new(file))?
+            });
+        }
+        let stale: Vec<_> = prune.profile_dir.iter().map(|dir| prune::find(dir, &used)).collect::<Result<_, _>>()?;
+        for (dir, stale) in prune.profile_dir.iter().zip(stale) {
+            let kept = stale.kept();
+            let (removed, bytes) = stale.delete()?;
+            say::log(&format!("prune: {}: deleted {removed} entries, {} MB; kept {kept}", dir.display(), bytes.div_ceil(1_000_000)));
+        }
+        Ok(())
+    };
+    steps().map_err(|f: Failure| {
+        say::log(&f.to_string());
+        f.kind
+    })
 }
 
 /// Everything that can be wrong with the request is found before anything is touched.

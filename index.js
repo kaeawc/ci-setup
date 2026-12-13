@@ -3,7 +3,7 @@
 "use strict";
 const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { existsSync, mkdtempSync, readFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdtempSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const pin = require("./binary.json");
 
@@ -39,6 +39,8 @@ async function install() {
   const dir = mkdtempSync(join(process.env.RUNNER_TEMP, "ci-setup-"));
   const tar = spawnSync("tar", ["-xzf", "-", "-C", dir], { input: archive, encoding: "utf8" });
   if (tar.status !== 0) throw new Error(`tar: ${tar.error?.message ?? tar.stderr}`);
+  // Later steps of the job run it by name, as `ci-setup prune`.
+  if (process.env.GITHUB_PATH) appendFileSync(process.env.GITHUB_PATH, `${dir}\n`);
   return join(dir, "ci-setup");
 }
 

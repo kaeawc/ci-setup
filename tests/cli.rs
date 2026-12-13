@@ -659,3 +659,221 @@ fn asks_for_what_actions_cache_saved() {
         })]
     );
 }
+
+mod prune {
+    use super::*;
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    const A: &str = "0123456789abcdef";
+    const B: &str = "fedcba9876543210";
+    const OLD: &str = "1111111111111111";
+
+    /// A `target/debug` with a crate built for hash `A`, one for `B`, and one for `OLD`, which no build uses any more.
+    fn target(name: &str) -> std::path::PathBuf {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-{name}-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let profile = dir.join("target/debug");
+        for hash in [A, B, OLD] {
+            for path in [
+                format!("deps/libfoo-{hash}.rlib"),
+                format!("deps/libfoo-{hash}.d"),
+                format!("build/foo-{hash}/output"),
+                format!(".fingerprint/foo-{hash}/lib-foo"),
+            ] {
+                fs::create_dir_all(profile.join(&path).parent().expect("parent")).expect("mkdir");
+                fs::write(profile.join(path), "built").expect("write");
+            }
+        }
+        profile
+    }
+
+    /// What `cargo build --message-format=json` prints for units with this hash.
+    fn messages(file: &Path, hash: &str) {
+        let artifact = format!(
+            r#"{{"reason":"compiler-artifact","filenames":["/x/target/debug/deps/libfoo-{hash}.rlib"],"executable":null,"fresh":true}}"#
+        );
+        let script = format!(r#"{{"reason":"build-script-executed","out_dir":"/x/target/debug/build/foo-{hash}/out"}}"#);
+        fs::write(file, format!("{artifact}\nnot json: a warning\n{script}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"))
+            .expect("write");
+    }
+
+    fn prune(dir: &Path, profile: &Path, args: &[&Path]) -> std::process::Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        command.arg("prune").arg("--profile-dir").arg(profile).args(args).current_dir(dir);
+        command.stdin(Stdio::null()).output().expect("run ci-setup")
+    }
+
+    fn left(profile: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for dir in ["deps", "build", ".fingerprint"] {
+            for entry in fs::read_dir(profile.join(dir)).expect("read") {
+                names.push(format!("{dir}/{}", entry.expect("entry").file_name().to_string_lossy()));
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn keeps_what_any_command_uses_and_deletes_the_rest() {
+        let profile = target("union");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let (tests, clippy) = (root.join("tests.json"), root.join("clippy.json"));
+        messages(&tests, A);
+        messages(&clippy, B);
+        let out = prune(root, &profile, &[&tests, &clippy]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("deleted 4 entries"));
+        let mut want = Vec::new();
+        for hash in [A, B] {
+            want.extend([
+                format!("build/foo-{hash}"),
+                format!("deps/libfoo-{hash}.d"),
+                format!("deps/libfoo-{hash}.rlib"),
+                format!(".fingerprint/foo-{hash}"),
+            ]);
+        }
+        want.sort();
+        assert_eq!(left(&profile), want);
+    }
+
+    #[test]
+    fn reads_stdin_without_files() {
+        let profile = target("stdin");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let file = root.join("m.json");
+        messages(&file, A);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        child.arg("prune").arg("--profile-dir").arg(&profile).stdin(Stdio::piped()).stderr(Stdio::null());
+        let mut child = child.spawn().expect("spawn");
+        child.stdin.take().expect("stdin").write_all(&fs::read(file).expect("read")).expect("write");
+        assert_eq!(child.wait().expect("wait").code(), Some(0));
+        assert_eq!(left(&profile).len(), 4);
+    }
+
+    #[test]
+    fn names_it_does_not_know_stay() {
+        let profile = target("unknown");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        for path in [
+            "deps/libfoo-0123456789ABCDEF.rlib",
+            "deps/libfoo-12345.rlib",
+            "deps/other",
+            "build/.lock",
+            ".fingerprint/foo",
+            ".fingerprint/foo-01234567.json",
+        ] {
+            fs::write(profile.join(path), "?").expect("write");
+        }
+        let file = root.join("m.json");
+        messages(&file, A);
+        assert_eq!(prune(root, &profile, &[&file]).status.code(), Some(0));
+        let names = left(&profile);
+        for kept in [
+            "deps/libfoo-0123456789ABCDEF.rlib",
+            "deps/libfoo-12345.rlib",
+            "deps/other",
+            "build/.lock",
+            ".fingerprint/foo",
+            ".fingerprint/foo-01234567.json",
+        ] {
+            assert!(names.contains(&kept.to_owned()), "{kept} was deleted");
+        }
+    }
+
+    /// Deletes nothing, and says 10.
+    #[test]
+    fn messages_it_cannot_use_delete_nothing() {
+        let profile = target("nothing");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let before = left(&profile);
+        let (good, empty, other) = (root.join("good.json"), root.join("empty.json"), root.join("other.json"));
+        messages(&good, A);
+        fs::write(&empty, "Compiling foo\nerror: could not compile\n").expect("write");
+        messages(&other, "2222222222222222");
+        let missing = root.join("missing.json");
+        for files in [vec![&empty], vec![&missing], vec![&good, &empty], vec![&good, &missing], vec![&other]] {
+            let files: Vec<&Path> = files.into_iter().map(AsRef::as_ref).collect();
+            let out = prune(root, &profile, &files);
+            assert_eq!(out.status.code(), Some(10), "{files:?}: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("nothing was deleted"));
+            assert_eq!(left(&profile), before, "{files:?}");
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_ci-setup"))
+            .arg("prune")
+            .arg("--profile-dir")
+            .arg(&profile)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run");
+        assert_eq!(out.status.code(), Some(10));
+        assert_eq!(left(&profile), before);
+    }
+
+    /// A failed command, or one cut short, doesn't name every unit: it deletes nothing, and says 10.
+    #[test]
+    fn a_failed_or_cut_short_command_deletes_nothing() {
+        let profile = target("unfinished");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let before = left(&profile);
+        let good = root.join("good.json");
+        messages(&good, A);
+        let text = fs::read_to_string(&good).expect("read");
+        let (failed, cut) = (root.join("failed.json"), root.join("cut.json"));
+        fs::write(&failed, text.replace("\"success\":true", "\"success\":false")).expect("write");
+        fs::write(&cut, text.lines().filter(|l| !l.contains("build-finished")).collect::<Vec<_>>().join("\n")).expect("write");
+        for files in [[&failed], [&cut]] {
+            let out = prune(root, &profile, &[&good, files[0]]);
+            assert_eq!(out.status.code(), Some(10), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(left(&profile), before);
+        }
+    }
+
+    /// A symlinked `deps` or profile directory is not followed out of `target`.
+    #[test]
+    fn a_symlinked_directory_is_not_followed() {
+        let profile = target("symlink");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let file = root.join("m.json");
+        messages(&file, A);
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).expect("mkdir");
+        fs::write(outside.join(format!("libfoo-{B}.rlib")), "x").expect("write");
+        fs::remove_dir_all(profile.join("deps")).expect("remove");
+        std::os::unix::fs::symlink(&outside, profile.join("deps")).expect("symlink");
+        assert_eq!(prune(root, &profile, &[&file]).status.code(), Some(0));
+        assert!(outside.join(format!("libfoo-{B}.rlib")).exists());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&profile, &link).expect("symlink");
+        assert_eq!(prune(root, &link, &[&file]).status.code(), Some(2));
+    }
+
+    #[test]
+    fn a_directory_that_is_no_profile_is_bad_usage() {
+        let profile = target("usage");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let file = root.join("m.json");
+        messages(&file, A);
+        let out = prune(root, &root.join("nowhere"), &[&file]);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(left(&profile).len(), 12);
+    }
+
+    #[test]
+    fn a_disk_that_refuses_is_its_own_error() {
+        let profile = target("disk");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let file = root.join("m.json");
+        messages(&file, A);
+        let deps = profile.join("deps");
+        fs::set_permissions(&deps, fs::Permissions::from_mode(0o555)).expect("chmod");
+        // root writes anywhere, and then nothing refuses.
+        let refuses = fs::write(deps.join("probe"), "").is_err();
+        let out = prune(root, &profile, &[&file]);
+        fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).expect("chmod");
+        if refuses {
+            assert_eq!(out.status.code(), Some(9), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}

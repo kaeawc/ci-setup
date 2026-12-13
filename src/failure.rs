@@ -21,6 +21,8 @@ pub(crate) enum Kind {
     Rustup = 8,
     /// This machine's disk refused a write.
     Disk = 9,
+    /// `prune` got no cargo messages it can use, or none that fit the directory: it deleted nothing.
+    Prune = 10,
 }
 
 impl Kind {
