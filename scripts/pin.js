@@ -110,13 +110,13 @@ function same(version, refs, commit) {
 
 try {
   const [command, version, ...rest] = process.argv.slice(2);
-  if (!version) throw new Error("usage: pin.js render|check|tag|reuse <version> ...");
+  if (!version) throw new Error("usage: pin.js render|check|tag|same|reuse <version> ...");
   if (command === "render" && rest.length === 2) process.stdout.write(render(version, rest[0], rest[1]));
   else if (command === "check" && rest.length === 2) check(version, join(rest[0], "binary.json"), rest[1]);
   else if (command === "tag" && rest.length === 1) process.stdout.write(tag(version, rest[0]));
   else if (command === "same" && rest.length === 2) same(version, rest[0], rest[1]);
   else if (command === "reuse" && rest.length === 5) reuse(version, ...rest);
-  else throw new Error("usage: pin.js render|check|tag|reuse <version> ...");
+  else throw new Error("usage: pin.js render|check|tag|same|reuse <version> ...");
 } catch (error) {
   console.error(`::error::${error.message}`);
   process.exitCode = 1;

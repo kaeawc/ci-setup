@@ -50,7 +50,11 @@ them: once the tag exists, that run skips crates.io.
   `Cargo.toml` or `release.yml`, even a dependency update, releases the version.
 - **Tagged, but no release:** the rerun reuses the tag, if it is the pinning commit of this run (its tree is the merged
   commit's with only `binary.json` replaced), and completes the release. The build artifacts are kept 30 days, as long as a rerun is allowed. Any other commit under the tag is an error: tags are never moved or deleted, so release
-  a fixed version.
+  a fixed version. The same check runs before assets go to a release that exists already.
+- **A rerun fails at the `release` job's checkout, the pinning commit can't be fetched:** GitHub prunes a commit no
+  ref points to after a while, and `--failed` keeps reusing the `pin` job's recorded commit. Rerun the `pin` job
+  and those after it: `gh run rerun <run id> --job <pin job id>` (`gh run view <run id> --json jobs` lists the ids).
+  It reuses the tag's commit if the tag exists, otherwise it makes a new pinning commit.
 - **Tagged, but not on crates.io:** the rerun publishes it, and does nothing if it is already there.
 - **A bad version is out:** release a fixed one. Tags and published versions never change. The owner can
   `cargo yank` the bad one, which keeps new projects from picking it up.
