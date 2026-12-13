@@ -599,7 +599,7 @@ fn the_action_runs_nothing_else() {
 fn the_action_says_when_it_is_older_than_its_release() {
     let job = Job::new("before");
     let skip = [("skip", "toolchain deps")];
-    let says = "::warning title=ci-setup::this commit is 9.9.9, but still runs 9.9.8: pin the commit that the tag action/v9.9.9 points to";
+    let says = "::warning title=ci-setup::this commit is 9.9.9, but still runs 9.9.8: pin the later commit whose binary.json names 9.9.9";
     job.action_of("9.9.9", "9.9.8", None, &skip).expect(0, &[says, "ready"]);
     let same = job.action(None, &skip);
     same.expect(0, &["ready"]);

@@ -23,7 +23,7 @@ It takes the place of `actions/checkout`, the toolchain's install or cache, and 
 cache. Saving stays with `actions/cache/save`, in the job that should save:
 
 ```yaml
-- uses: kaeawc/ci-setup@<commit> # the commit that the tag action/v1.2.3 points to
+- uses: kaeawc/ci-setup@<commit> # the commit that pins the release, not the release's own tag
   id: setup
 - run: cargo test --locked
 
@@ -41,11 +41,6 @@ cache. Saving stays with `actions/cache/save`, in the job that should save:
     path: ${{ steps.setup.outputs.deps-path }}
     key: ${{ steps.setup.outputs.deps-key }}
 ```
-
-Pin a commit that a tag `action/v…` points to, and Dependabot proposes the next one. The release's own tag, `v…`, is
-one commit too early: the binaries it names can only be pinned once they exist, so there the action still runs the
-release before, and says so. 0.1.0 is older than these tags: its commit is `b4eaa89`. From a commit without any tag,
-Dependabot goes to the newest one on `main`.
 
 It has to run as an action: GitHub gives the cache service's address and token only to actions. The action is one
 small JavaScript file without dependencies. It downloads the binary that `binary.json` pins, checks its SHA-256 and
