@@ -627,6 +627,15 @@ fn the_action_runs_the_pinned_binary() {
 }
 
 #[test]
+fn the_action_puts_the_binary_on_the_path_of_later_steps() {
+    let job = Job::new("path");
+    job.action(None, &[("skip", "toolchain deps")]).expect(0, &["ready"]);
+    let added = job.path_additions();
+    let dir = Path::new(added.strip_suffix('\n').expect("one line"));
+    assert!(dir.starts_with(job.dir.join("temp")) && dir.join("ci-setup").is_file() && !added.trim().contains('\n'), "{added:?}");
+}
+
+#[test]
 fn the_action_runs_nothing_else() {
     let job = Job::new("pin");
     job.action(Some(&"0".repeat(64)), &[]).expect(1, &["::error title=ci-setup::", "not the pinned 0000"]);
@@ -808,6 +817,23 @@ mod prune {
             .output()
             .expect("run");
         assert_eq!(out.status.code(), Some(10));
+        assert_eq!(left(&profile), before);
+    }
+
+    /// A file of two commands, the first failed: the last one's success doesn't make it an answer.
+    #[test]
+    fn a_failed_command_before_a_good_one_deletes_nothing() {
+        let profile = target("two");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let before = left(&profile);
+        let good = root.join("good.json");
+        messages(&good, A);
+        let text = fs::read_to_string(&good).expect("read");
+        let both = root.join("both.json");
+        fs::write(&both, format!("{}{text}", text.replace("\"success\":true", "\"success\":false"))).expect("write");
+        let out = prune(root, &profile, &[&both]);
+        assert_eq!(out.status.code(), Some(10), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("a build failed: nothing was deleted"));
         assert_eq!(left(&profile), before);
     }
 
