@@ -23,7 +23,7 @@ It takes the place of `actions/checkout`, the toolchain's install or cache, and 
 cache. Saving stays with `actions/cache/save`, in the job that should save:
 
 ```yaml
-- uses: kaeawc/ci-setup@<commit> # the commit that pins the release, not the release's own tag
+- uses: kaeawc/ci-setup@<commit> # the commit that the tag v1.2.3 points to
   id: setup
 - run: cargo test --locked
 
@@ -46,10 +46,20 @@ It has to run as an action: GitHub gives the cache service's address and token o
 small JavaScript file without dependencies. It downloads the binary that `binary.json` pins, checks its SHA-256 and
 runs it.
 
-This prints the commit to pin, the last one that changed `binary.json`:
+Pin the commit that a release's tag `v1.2.3` points to, with the tag as the comment, and Dependabot's update to the next
+release runs that release. The release workflow builds the binaries, then makes a commit that changes only `binary.json`
+(the version and the checksums) on top of the release's commit, and puts the tag on it, so a tag is never moved and its
+commit runs its own release. `main`'s `binary.json` follows in a normal pull request.
+
+`v0.1.0` and `v0.2.0` are older than this: their tags are one commit too early and still run the release before.
+Pin `b4eaa89` for 0.1.0 and `1c8b2a2` for 0.2.0. From a commit that no tag names, Dependabot proposes the tip of `main`,
+not the next tag, so change it once by hand to `@v<version>`'s commit of the first release made this way; after that
+Dependabot carries on from the tag.
+
+To see a tag's commit:
 
 ```bash
-gh api 'repos/kaeawc/ci-setup/commits?path=binary.json&per_page=1' --jq '.[0].sha'
+gh api repos/kaeawc/ci-setup/commits/v1.2.3 --jq .sha
 ```
 
 | Input | Default | |
