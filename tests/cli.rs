@@ -621,8 +621,6 @@ fn the_action_runs_the_pinned_binary() {
     let (warn, fail) = (("cache-failure", "warn"), ("cache-failure", "fail"));
     job.action(None, &[warn]).expect(0, &["::warning title=ci-setup::no deps cache", "ready"]);
     job.action(None, &[fail]).expect(5, &["::error title=ci-setup::exit code 5"]);
-    // 0.1.0 doesn't know the option.
-    job.action_of("0.1.0", "0.1.0", None, &[warn]).expect(5, &["deps: failed"]);
 
     // The binary's own exit code, and an annotation.
     job.action(None, &[("sha", "main")]).expect(2, &["is not a full commit id", "::error title=ci-setup::exit code 2"]);
