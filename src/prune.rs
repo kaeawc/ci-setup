@@ -62,6 +62,12 @@ fn has_doc(dir: &Path) -> bool {
     entries.into_iter().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("doc-")))
 }
 
+/// A page of a `cargo doc` unit: cargo names `target/doc/<crate>/index.html`. A directory named `doc` somewhere above a
+/// local cdylib's `.so` is no sign, so the file has to be a page too.
+fn is_doc_page(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "html") && path.components().any(|c| c.as_os_str() == "doc")
+}
+
 /// The package's name in a `package_id`, either `name 0.1.0 (source)` or `source#name@0.1.0` or `source#0.1.0`.
 fn package_name(id: &str) -> Option<&str> {
     if let Some((source, rest)) = id.split_once('#') {
@@ -108,13 +114,13 @@ impl Used {
 }
 
 /// The hashes one cargo command's messages use. Anything that isn't a message is skipped, as cargo's own output can be
-/// mixed in. Errors when the stream has no `build-finished` with `success: true`, as a failed or cut-short command
-/// doesn't name every unit; and when no unit is named, as then the command did not run, or cargo's messages are not
+/// mixed in. Errors when the stream has no `build-finished`, or one that isn't `success: true`, as a failed or cut-short
+/// command doesn't name every unit; and when no unit is named, as then the command did not run, or cargo's messages are not
 /// what this knows.
 pub(crate) fn used(source: &str, reader: impl BufRead) -> Result<Used, Failure> {
     let mut used = Used::default();
     let mut units = 0_usize;
-    let mut finished = None;
+    let (mut finished, mut failed) = (false, false);
     for line in reader.split(b'\n') {
         let line = line.map_err(|e| Failure::new(Kind::Prune, format!("{source}: {e}")))?;
         let Ok(message) = serde_json::from_slice::<Value>(&line) else { continue };
@@ -125,7 +131,8 @@ pub(crate) fn used(source: &str, reader: impl BufRead) -> Result<Used, Failure> 
             }
             Some("build-script-executed") => (message.get("out_dir").and_then(Value::as_str).into_iter().collect(), false),
             Some("build-finished") => {
-                finished = message.get("success").and_then(Value::as_bool);
+                finished = true;
+                failed |= message.get("success").and_then(Value::as_bool) != Some(true);
                 continue;
             }
             _ => continue,
@@ -147,14 +154,15 @@ pub(crate) fn used(source: &str, reader: impl BufRead) -> Result<Used, Failure> 
             let package = message.get("package_id").and_then(Value::as_str).and_then(package_name);
             let target = message.get("target").and_then(|t| t.get("name")).and_then(Value::as_str);
             let names = package.into_iter().chain(target).map(|n| n.replace('-', "_")).collect();
-            let doc = loose.iter().all(|path| path.components().any(|c| c.as_os_str() == "doc"));
+            let doc = loose.iter().all(|path| is_doc_page(path));
             used.loose.push(Loose { paths: loose, names, doc });
         }
     }
-    match finished {
-        Some(true) => {}
-        Some(false) => return Err(Failure::new(Kind::Prune, format!("{source}: the build failed: nothing was deleted"))),
-        None => return Err(Failure::new(Kind::Prune, format!("{source}: no build-finished message: cut short? nothing was deleted"))),
+    if failed {
+        return Err(Failure::new(Kind::Prune, format!("{source}: a build failed: nothing was deleted")));
+    }
+    if !finished {
+        return Err(Failure::new(Kind::Prune, format!("{source}: no build-finished message: cut short? nothing was deleted")));
     }
     if used.hashes.is_empty() && used.loose.iter().all(|unit| unit.names.is_empty()) {
         let seen = if units == 0 { "no compiler-artifact or build-script-executed message" } else { "no file named by a hash" };
@@ -190,7 +198,11 @@ pub(crate) fn find(profile: &Path, used: &Used) -> Result<Stale, Failure> {
             let entry = entry.map_err(|e| disk(&dir, e))?;
             // A name that isn't text, or has no hash, is not ours to judge.
             let name = entry.file_name();
+            // Only a fingerprint says nothing of its unit's files: a `deps` or `build` entry of another hash is an old one.
             let by_name = || {
+                if dir.file_name() != Some(std::ffi::OsStr::new(".fingerprint")) {
+                    return None;
+                }
                 let krate = crate_of_entry(&name)?;
                 Some(resolved.names.contains(krate.as_str()) || (resolved.doc_names.contains(krate.as_str()) && has_doc(&entry.path())))
             };
@@ -360,7 +372,104 @@ mod tests {
         let stale = find(&profile, &used).expect("find");
         let mut names: Vec<_> = stale.paths.iter().map(|p| p.strip_prefix(&profile).expect("under").display().to_string()).collect();
         names.sort();
-        assert_eq!(names, [".fingerprint/my-docs-3333333333333333".to_owned(), format!(".fingerprint/other-{B}")]);
+        // `deps` is judged by hash alone: with no link, a file of these units that nothing else names goes.
+        let want = [".fingerprint/my-docs-3333333333333333".to_owned(), format!(".fingerprint/other-{B}")];
+        assert_eq!(names, [&want[..], &[format!("deps/ex-{B}"), format!("deps/libplug-{B}.so")]].concat());
+    }
+
+    /// A cdylib's old files in `deps` and `build` go; only its `.fingerprint` is kept by name. Its current file in
+    /// `deps` is the one the `target/debug` file links to.
+    #[test]
+    fn a_name_keeps_only_a_fingerprint() {
+        let root = tempdir("by-name");
+        let profile = root.join("debug");
+        for path in [
+            format!("deps/libplug-{A}.so"),
+            format!("deps/libplug-{B}.so"),
+            format!("deps/plug-{B}"),
+            format!("build/plug-{B}/output"),
+            format!(".fingerprint/plug-{B}/lib-plug"),
+        ] {
+            fs::create_dir_all(profile.join(&path).parent().expect("parent")).expect("dir");
+            fs::write(profile.join(path), "x").expect("write");
+        }
+        // Not linked, as on a disk that can't: the unit is known by name.
+        let unit = format!(
+            "{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/p#plug@0.1.0\",\"target\":{{\"name\":\"plug\"}},\"filenames\":[\"{}/libplug.so\"]}}\n\
+             {{\"reason\":\"build-finished\",\"success\":true}}\n",
+            profile.display()
+        );
+        let used = messages(&format!("{unit}{{\"reason\":\"compiler-artifact\",\"filenames\":[\"/t/libfoo-{A}.rlib\"]}}\n")).expect("used");
+        let mut names: Vec<_> = find(&profile, &used)
+            .expect("find")
+            .paths
+            .iter()
+            .map(|p| p.strip_prefix(&profile).expect("under").display().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, [format!("build/plug-{B}"), format!("deps/libplug-{B}.so"), format!("deps/plug-{B}")]);
+        assert!(profile.join(format!(".fingerprint/plug-{B}")).exists());
+    }
+
+    /// A cdylib built in a directory called `doc` is a library, not a page.
+    #[test]
+    fn a_directory_called_doc_does_not_make_a_doc_unit() {
+        for (path, doc) in [
+            ("/w/doc/app/target/debug/libplug.so", false),
+            ("/w/doc/app/target/debug/plug.dll", false),
+            ("/w/target/doc/plug/index.html", true),
+            ("/w/target/x86_64-unknown-linux-gnu/doc/plug/index.html", true),
+            ("/w/target/debug/plug/index.html", false),
+        ] {
+            assert_eq!(is_doc_page(Path::new(path)), doc, "{path}");
+        }
+        let unit = "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/p#plug@0.1.0\",\"target\":{\"name\":\"plug\"},\"filenames\":[\"/w/doc/app/target/debug/libplug.so\"]}\n";
+        let text = format!(
+            "{unit}{{\"reason\":\"compiler-artifact\",\"filenames\":[\"/t/libfoo-{A}.rlib\"]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+        );
+        assert!(!messages(&text).expect("used").loose[0].doc);
+    }
+
+    /// Every command's `build-finished` counts, not the last one's.
+    #[test]
+    fn every_command_of_a_stream_must_have_succeeded() {
+        let artifact = format!("{{\"reason\":\"compiler-artifact\",\"filenames\":[\"/t/libfoo-{A}.rlib\"]}}\n");
+        let (ok, bad) = ("{\"reason\":\"build-finished\",\"success\":true}\n", "{\"reason\":\"build-finished\",\"success\":false}\n");
+        assert!(messages(&format!("{artifact}{ok}{artifact}{ok}")).is_ok());
+        for text in [
+            format!("{artifact}{bad}{artifact}{ok}"),
+            format!("{artifact}{ok}{artifact}{bad}"),
+            format!("{artifact}{ok}{artifact}{bad}{ok}"),
+        ] {
+            assert_eq!(messages(&text).expect_err(&text).kind, Kind::Prune, "{text}");
+        }
+    }
+
+    /// An example is uplifted to `examples/` as a hard link of the file in `deps`.
+    #[test]
+    fn an_example_keeps_the_file_it_links_to() {
+        let root = tempdir("example");
+        let profile = profile(&root);
+        fs::create_dir_all(profile.join("examples")).expect("dir");
+        fs::write(profile.join(format!("deps/ex-{B}")), "new").expect("write");
+        fs::write(profile.join("deps/ex-3333333333333333"), "old").expect("write");
+        fs::hard_link(profile.join(format!("deps/ex-{B}")), profile.join("examples/ex")).expect("link");
+        let text = format!(
+            "{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/p#0.1.0\",\"target\":{{\"name\":\"ex\"}},\"filenames\":[\"{0}/examples/ex\"],\"executable\":\"{0}/examples/ex\"}}\n\
+             {{\"reason\":\"compiler-artifact\",\"filenames\":[\"/t/libfoo-{A}.rlib\"]}}\n\
+             {{\"reason\":\"build-finished\",\"success\":true}}\n",
+            profile.display()
+        );
+        let used = messages(&text).expect("used");
+        assert_eq!(used.loose.len(), 1);
+        let names: Vec<_> = find(&profile, &used)
+            .expect("find")
+            .paths
+            .iter()
+            .map(|p| p.file_name().expect("name").to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"ex-3333333333333333".to_owned()), "{names:?}");
+        assert!(!names.contains(&format!("ex-{B}")), "{names:?}");
     }
 
     #[test]
