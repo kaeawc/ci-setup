@@ -1,9 +1,9 @@
 {
   "releases": "https://github.com/kaeawc/ci-setup/releases/download",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "sha256": {
-    "x86_64-unknown-linux-musl": "17b13df367ffc3a8da4f0139745b6791467cdafd6c9e5c6b2513428d6937748f",
-    "aarch64-unknown-linux-musl": "162daaf1400a8cc99ba22b49aff10de82ad3317c4d844b496a689cbbd19974a2",
-    "aarch64-apple-darwin": "d1c399f5edb5bb1effa17ae11fe37cd611c8165b3d4d906d01b4d7bbf9554dd6"
+    "x86_64-unknown-linux-musl": "d37e08a6b8c41510c53e175a3c31fda145c62c3aca5e50e80e909037fe8b4117",
+    "aarch64-unknown-linux-musl": "7b4e582a97fa4a7f47a2d30bb65453dff1d36b4635a55d0a8e57051be8745c9f",
+    "aarch64-apple-darwin": "5ff088f39105e2649801a085ded3d696314b1ea65905b924ec522e66d5f465b9"
   }
 }

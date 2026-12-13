@@ -46,6 +46,12 @@ It has to run as an action: GitHub gives the cache service's address and token o
 small JavaScript file without dependencies. It downloads the binary that `binary.json` pins, checks its SHA-256 and
 runs it.
 
+This prints the commit to pin, the last one that changed `binary.json`:
+
+```bash
+gh api 'repos/kaeawc/ci-setup/commits?path=binary.json&per_page=1' --jq '.[0].sha'
+```
+
 | Input | Default | |
 | --- | --- | --- |
 | `sha` | the run's commit | A full commit id. Not a branch: it could move halfway. |
@@ -55,7 +61,7 @@ runs it.
 | `toolchain-path` | `~/.rustup/toolchains/1.*` | |
 | `deps-prefix` | `deps-OS-ARCH-JOB-` | The key, up to the hashes that are added. Jobs of a matrix share the default. |
 | `deps-path` | cargo's registry and git caches, and `target` | One path a line. |
-| `cache-failure` | `warn` | What a failed or refused cache does: `warn` and go on, or `fail` the step. 0.1.0 always fails. |
+| `cache-failure` | `warn` | What a failed or refused cache does: `warn` and go on, or `fail` the step. |
 | `token` | the job's | Needs `contents: read`. |
 
 Outputs: `toolchain` (`hit`, `miss`, `failed`), `deps` (`hit`, `partial`, `miss`, `failed`), and a `-key` and a
@@ -75,6 +81,9 @@ otherwise the newest.
 
 - A file counts with all that is in it, so a new description is a `partial` too. That costs main one more save. rust-cache
   reads the manifests instead, and leaves out the versions of your own crates.
+- An entry saved after a `partial` keeps the crates built before the change, so it grows until the toolchain changes: a
+  new profile took rust-build's from 171 to 292 MB ([run](https://github.com/kaeawc/ci-setup/actions/runs/49108123655),
+  2026-12-13).
 - It takes two requests to GitHub's API, however many crates there are: one for `rust-toolchain.toml`, and one for the
   list of files, in which git's ids stand for what is in them. For 4,800 files with 660 `Cargo.toml` that list was 1.5 MB
   and took 0.9 s, against 0.5 s for `Cargo.lock` alone (rust-lang/cargo, median of 3, `curl` on an Apple M3 Max,

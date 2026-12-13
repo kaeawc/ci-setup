@@ -12,7 +12,7 @@ const TARGETS = {
   "linux-arm64": "aarch64-unknown-linux-musl",
   "darwin-arm64": "aarch64-apple-darwin",
 };
-const OPTIONS = ["sha", "fetch-depth", "toolchain-prefix", "toolchain-path", "deps-prefix", "deps-path"];
+const OPTIONS = ["sha", "fetch-depth", "toolchain-prefix", "toolchain-path", "deps-prefix", "deps-path", "cache-failure"];
 
 async function download(url) {
   for (let tries = 1; ; tries++) {
@@ -57,8 +57,6 @@ async function main() {
   const input = (name) => (process.env[`INPUT_${name.toUpperCase()}`] ?? "").trim();
   const args = OPTIONS.filter(input).map((name) => `--${name}=${input(name)}`);
   for (const part of input("skip").split(/[\s,]+/).filter(Boolean)) args.push(`--skip=${part}`);
-  // Until binary.json pins a newer one, this file runs 0.1.0, which doesn't know the option and always fails.
-  if (pin.version !== "0.1.0" && input("cache-failure")) args.push(`--cache-failure=${input("cache-failure")}`);
   const env = { ...process.env, GITHUB_TOKEN: input("token") };
   delete env.INPUT_TOKEN;
   const run = spawnSync(await install(), args, { env, stdio: "inherit" });
