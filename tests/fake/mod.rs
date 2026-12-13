@@ -287,17 +287,15 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
     let path = head.split(' ').nth(1).unwrap_or_default();
     let bearer = header("authorization").unwrap_or_default();
     let mut server = shared.lock().expect("lock");
-    let mut more = String::new();
     let (status, range, reply, send) = if let Some(asked) = path.strip_prefix("/api/repos/owner/app/") {
         assert_eq!(bearer, format!("Bearer {TOKEN}"));
         server.api_asked.push(asked.to_owned());
-        let (status, reply) = match server.api_refuses {
-            Some((status, header)) => {
-                more = format!("{header}\r\n");
-                (status, Vec::new())
-            }
-            None => api(&server, asked).map_or_else(|| (404, b"{}".to_vec()), |reply| (200, reply)),
-        };
+        if let Some((status, header)) = server.api_refuses {
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n{header}\r\nConnection: close\r\n\r\n");
+            let _ = (&stream).write_all(head.as_bytes());
+            return;
+        }
+        let (status, reply) = api(&server, asked).map_or_else(|| (404, b"{}".to_vec()), |reply| (200, reply));
         let length = reply.len();
         (status, None, reply, length)
     } else if path.starts_with("/releases/") {
@@ -324,7 +322,7 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
     };
     drop(server);
     let range = range.map(|r| format!("Content-Range: {r}\r\n")).unwrap_or_default();
-    let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{range}{more}Connection: close\r\n\r\n", reply.len());
+    let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{range}Connection: close\r\n\r\n", reply.len());
     let mut to = &stream;
     let _ = to.write_all(head.as_bytes()).and_then(|()| to.write_all(&reply[..send]));
 }
