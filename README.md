@@ -47,11 +47,14 @@ small JavaScript file without dependencies. It downloads the binary that `binary
 runs it.
 
 Pin the commit that a release's tag `v1.2.3` points to, with the tag as the comment, and Dependabot's update to the next
-release runs that release. The release workflow builds the binaries, commits their checksums to `binary.json`, and
-only then puts the tag on that commit, so a tag is never moved and its commit runs its own release.
+release runs that release. The release workflow builds the binaries, then makes a commit that changes only `binary.json`
+(the version and the checksums) on top of the release's commit, and puts the tag on it, so a tag is never moved and its
+commit runs its own release. `main`'s `binary.json` follows in a normal pull request.
+
 `v0.1.0` and `v0.2.0` are older than this: their tags are one commit too early and still run the release before.
-Pin `b4eaa89` for 0.1.0, and for 0.2.0 the commit that last changed `binary.json` before the first release made this
-way. After that, change the comment to the new tag and let Dependabot carry on.
+Pin `b4eaa89` for 0.1.0 and `1c8b2a2` for 0.2.0. From a commit that no tag names, Dependabot proposes the tip of `main`,
+not the next tag, so change it once by hand to `@v<version>`'s commit of the first release made this way; after that
+Dependabot carries on from the tag.
 
 To see a tag's commit:
 

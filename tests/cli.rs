@@ -904,15 +904,15 @@ mod prune {
     }
 }
 
-/// `node scripts/pin.js`, which the release workflow runs on the commit its tag is put on.
-fn pin(args: &[&str]) -> (bool, String) {
+/// `node scripts/pin.js`, which the release workflow runs with the API's answers saved as files.
+fn pin(args: &[&str]) -> (bool, String, String) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/pin.js");
     let out = Command::new("node").arg(script).args(args).output().expect("node");
-    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 #[test]
-fn a_release_tag_needs_a_binary_json_that_pins_its_version() {
+fn a_release_tag_needs_a_binary_json_that_pins_the_built_archives() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pin");
     let (dist, old) = (dir.join("dist"), dir.join("old.json"));
     fs::create_dir_all(&dist).expect("create");
@@ -925,20 +925,42 @@ fn a_release_tag_needs_a_binary_json_that_pins_its_version() {
     let (dist, old) = (dist.to_str().expect("utf8"), old.to_str().expect("utf8"));
 
     // The rendered file is the one a tag may name.
-    let rendered = Command::new("node")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/pin.js"))
-        .args(["render", "1.2.3", dist, old])
-        .output()
-        .expect("node");
-    assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
-    fs::write(dir.join("binary.json"), &rendered.stdout).expect("write");
-    let here = dir.to_str().expect("utf8");
-    assert_eq!(pin(&["check", "1.2.3", here]), (true, String::new()));
+    let (ok, rendered, err) = pin(&["render", "1.2.3", dist, old]);
+    assert!(ok, "{err}");
+    let file = dir.join("binary.json");
+    fs::write(&file, &rendered).expect("write");
+    let (here, file) = (dir.to_str().expect("utf8"), file.to_str().expect("utf8"));
+    assert!(pin(&["check", "1.2.3", here, dist]).0);
 
-    // Not the commit before the pin: the old version, or no checksum.
-    assert!(pin(&["check", "1.2.4", here]).1.contains("pins 1.2.3, not 1.2.4"));
-    fs::write(dir.join("binary.json"), r#"{"version": "1.2.3", "sha256": {"x86_64-unknown-linux-musl": ""}}"#).expect("write");
-    assert!(pin(&["check", "1.2.3", here]).1.contains("no SHA-256 for x86_64-unknown-linux-musl"));
+    // Not the commit before the pin: the old version, no checksum, or another build's.
+    assert!(pin(&["check", "1.2.4", here, dist]).2.contains("pins 1.2.3, not 1.2.4"));
+    fs::write(file, rendered.replace(&"0".repeat(64), &"f".repeat(64))).expect("write");
+    assert!(pin(&["check", "1.2.3", here, dist]).2.contains("x86_64-unknown-linux-musl is not the built archive's"));
+    fs::write(file, r#"{"version": "1.2.3", "sha256": {"x86_64-unknown-linux-musl": ""}}"#).expect("write");
+    assert!(pin(&["check", "1.2.3", here, dist]).2.contains("no SHA-256 for x86_64-unknown-linux-musl"));
     // And no render without all three archives of that version.
-    assert!(pin(&["render", "1.2.4", dist, old]).1.contains("has no ci-setup-x86_64-unknown-linux-musl-v1.2.4"));
+    assert!(pin(&["render", "1.2.4", dist, old]).2.contains("has no ci-setup-x86_64-unknown-linux-musl-v1.2.4"));
+
+    // A tag found by its API answer: absent, a commit, or something to refuse.
+    let refs = dir.join("refs.json");
+    let refs = refs.to_str().expect("utf8");
+    let sha = "a".repeat(40);
+    fs::write(refs, r#"[{"ref": "refs/tags/v1.2.30", "object": {"type": "commit", "sha": "bbbb"}}]"#).expect("write");
+    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, String::new(), String::new()));
+    fs::write(refs, format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "commit", "sha": "{sha}"}}}}]"#)).expect("write");
+    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, sha.clone(), String::new()));
+    fs::write(refs, format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "tag", "sha": "{sha}"}}}}]"#)).expect("write");
+    assert!(pin(&["tag", "1.2.3", refs]).2.contains("not a lightweight tag"));
+
+    // A rerun reuses the tag only if it is the release commit's child pinning these archives.
+    fs::write(file, &rendered).expect("write");
+    let (release, commit) = ("c".repeat(40), dir.join("commit.json"));
+    let commit = commit.to_str().expect("utf8");
+    fs::write(commit, format!(r#"{{"sha": "{sha}", "parents": [{{"sha": "{release}"}}]}}"#)).expect("write");
+    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, file]).0);
+    fs::write(commit, format!(r#"{{"sha": "{sha}", "parents": [{{"sha": "{sha}"}}]}}"#)).expect("write");
+    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, file]).2.contains("not the release commit"));
+    fs::write(commit, format!(r#"{{"sha": "{sha}", "parents": [{{"sha": "{release}"}}]}}"#)).expect("write");
+    fs::write(file, rendered.replace(&"1".repeat(64), &"f".repeat(64))).expect("write");
+    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, file]).2.contains("is not the built archive's"));
 }
