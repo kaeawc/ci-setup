@@ -123,12 +123,15 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
 - Each file is one command's messages (`-` or none is stdin). What any of them uses stays, so clippy's crates survive the
   tests' pruning. A command that is left out has its crates deleted: give all of them.
 - The `compiler-artifact` and `build-script-executed` messages name every file in use with the 16 hex digits cargo puts
-  in its name. In `deps`, `build` and `.fingerprint` of each `--profile-dir` (default `target/debug`; repeatable, give
-  those the job built), an entry with such a hash that no message names is deleted. A binary of your own, which has no
-  hash in the name cargo reports, is found through its hard link in `deps`. A unit that cargo reports by a path with
-  no hash and no such link (a cdylib) keeps the `.fingerprint` entries with its package's or target's name, and a
-  `cargo doc` unit (its pages are `.html` files under a `doc` directory) its `doc-*` fingerprints: more stays than
-  needed, never less. Its old files in `deps` and `build` go like any other's.
+  in its name (cargo 1.100 names a unit's directory by the hash alone). In `deps`, `build` and `.fingerprint` of each
+  `--profile-dir` (default `target/debug`; repeatable, give those the job built), an entry with such a hash that no
+  message names is deleted. Both layouts are understood, read from each directory and not from cargo's version: up to
+  cargo 1.99 `deps/<name>-<hash>*`, `.fingerprint/<name>-<hash>` and `build/<name>-<hash>`; from 1.100
+  `build/<package>/<hash>/` (a package's directory goes when none of its units is in use). A binary of your own, which has no
+  hash in the name cargo reports, is found through its hard link in `deps`, or in a unit's `out` on 1.100. A unit that cargo reports by a path with
+  no hash and no such link (a cdylib) keeps the `.fingerprint` entries with its package's or target's name (on 1.100,
+  all the units of that package), and a `cargo doc` unit (its pages are `.html` files under a `doc` directory) its
+  `doc-*` fingerprints: more stays than needed, never less. Its old files in `deps` and `build` go like any other's.
 - Every `build-finished` message of every file must be `success: true`, and each file needs one: a failed or cut-short
   command doesn't name every unit.
   A symlinked profile directory is refused, and a symlinked `deps`, `build` or `.fingerprint` is skipped.

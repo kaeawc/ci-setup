@@ -5,6 +5,11 @@
 //! every unit with the 16 hex digits cargo puts in its name. Only a name that has that shape and a hash that no
 //! message mentions is deleted. Anything else stays: if cargo changes its names, the entry gets bigger or the next build
 //! compiles more, and no build is ever wrong.
+//!
+//! Two layouts of a profile's directory are known, and a directory may hold both (an entry saved by one cargo and used by
+//! the next): up to cargo 1.99 a unit's files are `deps/<name>-<hash>*`, `.fingerprint/<name>-<hash>/` and, for a build
+//! script, `build/<name>-<hash>/`; from 1.100 all of a unit's files are in `build/<package>/<hash>/{fingerprint,out,run}`,
+//! with the hash alone as the name. Which one an entry is in is read from the entry, not from cargo's version.
 
 use std::collections::HashSet;
 use std::fs;
@@ -23,8 +28,12 @@ const UNITS: [&str; 3] = ["deps", "build", ".fingerprint"];
 fn hash_of(name: &str) -> Option<&str> {
     let stem = name.split('.').next()?;
     let (crate_name, hash) = stem.rsplit_once('-')?;
-    let is_hash = hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    (is_hash && !crate_name.is_empty()).then_some(hash)
+    (is_hash(hash) && !crate_name.is_empty()).then_some(hash)
+}
+
+/// Whether a name is 16 lowercase hex digits and nothing else: the directory of a unit in the layout of cargo 1.100.
+fn is_hash(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A unit that cargo reported by a path with no hash in it, such as `target/debug/ci-setup`, an example uplifted to
@@ -56,7 +65,7 @@ fn crate_of_entry(name: &std::ffi::OsStr) -> Option<String> {
     name.to_str().and_then(crate_of)
 }
 
-/// Whether a fingerprint directory is a doc unit's.
+/// Whether a fingerprint directory is a doc unit's. A directory that can't be read is not.
 fn has_doc(dir: &Path) -> bool {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     entries.into_iter().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("doc-")))
@@ -93,24 +102,58 @@ impl Used {
         self.loose.extend(other.loose);
     }
 
-    /// What the units reported without a hash use. Cargo hard links such a file to the one in `deps` or `examples` that has a hash,
-    /// and that hash is in use. A unit with no such link keeps every entry of its name: more than needed, never less.
-    fn resolve(&self, dirs: &[PathBuf]) -> Resolved<'_> {
-        let entries: Vec<_> = dirs.iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()).collect();
+    /// What the units reported without a hash use. Cargo hard links such a file to the one in `deps`, `examples` or a unit's
+    /// `out` that has a hash, and that hash is in use. A unit with no such link keeps every entry of its name: more than
+    /// needed, never less.
+    fn resolve(&self, profile: &Path) -> Resolved<'_> {
         let mut found = Resolved::default();
+        if self.loose.is_empty() {
+            return found;
+        }
+        // The file's identity, and the hash of the unit it belongs to.
+        let mut files: Vec<((u64, u64), String)> = Vec::new();
+        let mut add = |entry: &fs::DirEntry, hash: Option<&str>| {
+            let name = entry.file_name();
+            let hash = hash.or_else(|| name.to_str().and_then(hash_of)).map(str::to_owned);
+            if let (Some(hash), Ok(meta)) = (hash, entry.metadata()) {
+                files.push(((meta.dev(), meta.ino()), hash));
+            }
+        };
+        for dir in ["deps", "examples"] {
+            fs::read_dir(profile.join(dir)).into_iter().flatten().flatten().for_each(|entry| add(&entry, None));
+        }
+        for (_, unit) in split_units(&profile.join("build")) {
+            fs::read_dir(unit.join("out")).into_iter().flatten().flatten().for_each(|entry| {
+                add(&entry, unit.file_name().and_then(|n| n.to_str()));
+            });
+        }
         for unit in &self.loose {
             let ids: HashSet<(u64, u64)> =
                 unit.paths.iter().filter_map(|path| fs::metadata(path).ok()).map(|m| (m.dev(), m.ino())).collect();
-            let linked: Vec<_> = entries.iter().filter(|e| e.metadata().is_ok_and(|m| ids.contains(&(m.dev(), m.ino())))).collect();
-            let hashes = linked.iter().filter_map(|e| e.file_name().to_str().and_then(hash_of).map(str::to_owned)).collect::<Vec<_>>();
+            let hashes: Vec<&String> = files.iter().filter(|(id, _)| ids.contains(id)).map(|(_, hash)| hash).collect();
             if hashes.is_empty() {
                 let names = if unit.doc { &mut found.doc_names } else { &mut found.names };
                 names.extend(unit.names.iter().map(String::as_str));
             }
-            found.hashes.extend(hashes);
+            found.hashes.extend(hashes.into_iter().cloned());
         }
         found
     }
+}
+
+/// The units of the layout of cargo 1.100 under a profile's `build`: `build/<package>/<hash>`, each a real directory, with
+/// the package's directory. A symlink is neither.
+fn split_units(build: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let real_dir = |entry: &fs::DirEntry| entry.file_type().is_ok_and(|t| t.is_dir());
+    let packages = fs::read_dir(build).into_iter().flatten().flatten().filter(real_dir);
+    let mut units = Vec::new();
+    for package in packages {
+        let children = fs::read_dir(package.path()).into_iter().flatten().flatten();
+        for unit in children.filter(real_dir).filter(|unit| unit.file_name().to_str().is_some_and(is_hash)) {
+            units.push((package.path(), unit.path()));
+        }
+    }
+    units
 }
 
 /// The hashes one cargo command's messages use. Anything that isn't a message is skipped, as cargo's own output can be
@@ -140,8 +183,11 @@ pub(crate) fn used(source: &str, reader: impl BufRead) -> Result<Used, Failure> 
         units += 1;
         let (mut loose, mut hashed) = (Vec::new(), false);
         for path in paths {
-            for component in path.split(['/', '\\']) {
-                let hash = hash_of(component);
+            let components: Vec<&str> = path.split(['/', '\\']).collect();
+            for (at, component) in components.iter().enumerate() {
+                // `build/<package>/<hash>/...` is a unit of cargo 1.100; a bare hash elsewhere is no unit's.
+                let bare = (at >= 2 && components[at - 2] == "build" && is_hash(component)).then_some(*component);
+                let hash = hash_of(component).or(bare);
                 hashed |= hash.is_some();
                 used.hashes.extend(hash.map(str::to_owned));
             }
@@ -191,11 +237,16 @@ pub(crate) fn find(profile: &Path, used: &Used) -> Result<Stale, Failure> {
     if dirs.is_empty() {
         return Err(usage(format!("none of {} is in it: not a cargo profile's directory", UNITS.join(", "))));
     }
-    let resolved = used.resolve(&[profile.join("deps"), profile.join("examples")]);
+    let resolved = used.resolve(profile);
     let (mut paths, mut kept, mut matched) = (Vec::new(), 0, 0);
+    let split = split_units(&profile.join("build"));
     for dir in dirs {
         for entry in fs::read_dir(&dir).map_err(|e| disk(&dir, e))? {
             let entry = entry.map_err(|e| disk(&dir, e))?;
+            // A package's directory of cargo 1.100's layout is judged unit by unit, below.
+            if split.iter().any(|(package, _)| *package == entry.path()) {
+                continue;
+            }
             // A name that isn't text, or has no hash, is not ours to judge.
             let name = entry.file_name();
             // Only a fingerprint says nothing of its unit's files: a `deps` or `build` entry of another hash is an old one.
@@ -215,6 +266,32 @@ pub(crate) fn find(profile: &Path, used: &Used) -> Result<Stale, Failure> {
                 None => {}
             }
             kept += 1;
+        }
+    }
+    let mut packages: Vec<&PathBuf> = split.iter().map(|(package, _)| package).collect();
+    packages.dedup();
+    for package in packages {
+        let (mut stale, mut all) = (Vec::new(), 0);
+        let package_name = package.file_name().and_then(|n| n.to_str()).unwrap_or_default().replace('-', "_");
+        for (_, unit) in split.iter().filter(|(p, _)| p == package) {
+            all += 1;
+            let hash = unit.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            // A unit that cargo reported by no hash and no link is known by its package's name; only a doc unit says what it is.
+            let by_name = resolved.names.contains(package_name.as_str())
+                || (resolved.doc_names.contains(package_name.as_str()) && has_doc(&unit.join("fingerprint")));
+            if used.hashes.contains(hash) || resolved.hashes.contains(hash) || by_name {
+                matched += 1;
+            } else {
+                stale.push(unit.clone());
+            }
+        }
+        kept += all - stale.len();
+        // Nothing else in it: the package's directory goes with its units.
+        let others = fs::read_dir(package).map_err(|e| disk(package, e))?.count();
+        if stale.len() == all && others == all {
+            paths.push(package.clone());
+        } else {
+            paths.extend(stale);
         }
     }
     if matched == 0 {
@@ -558,6 +635,209 @@ mod tests {
             .map(|p| p.file_name().expect("name").to_string_lossy().into_owned())
             .collect();
         assert!(names.contains(&"app-3333333333333333".to_owned()) && !names.contains(&"app-2222222222222222".to_owned()), "{names:?}");
+    }
+
+    /// Makes files, and their directories.
+    fn touch(profile: &Path, paths: &[String]) {
+        for path in paths {
+            fs::create_dir_all(profile.join(path).parent().expect("parent")).expect("dir");
+            fs::write(profile.join(path), "x").expect("write");
+        }
+    }
+
+    fn deleted(profile: &Path, used: &Used) -> Vec<String> {
+        let mut names: Vec<_> = find(profile, used)
+            .expect("find")
+            .paths
+            .iter()
+            .map(|p| p.strip_prefix(profile).expect("under").display().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const C: &str = "2222222222222222";
+
+    /// Cargo 1.100: `build/<package>/<hash>/{fingerprint,out,run}`, with no `deps` and no `.fingerprint`.
+    #[test]
+    fn the_layout_of_cargo_1_100_is_judged_by_the_hash_dir() {
+        let root = tempdir("split");
+        let profile = root.join("debug");
+        touch(
+            &profile,
+            &[
+                format!("build/foo/{A}/out/libfoo-{A}.rlib"),
+                format!("build/foo/{A}/fingerprint/lib-foo"),
+                format!("build/foo/{B}/out/libfoo-{B}.rlib"),
+                format!("build/foo/{C}/run/stdout"),
+                format!("build/old/{B}/out/libold-{B}.rlib"),
+                format!("build/old-too/{B}/out/x"),
+                format!("build/old-too/{C}/out/x"),
+                "build/foo/notes".to_owned(),
+                "build/loose-file".to_owned(),
+                "incremental/foo-1abc/s-1.lock".to_owned(),
+                "examples/ex".to_owned(),
+            ],
+        );
+        // `build/foo` has a file of its own, so only its stale units go; `old` has nothing else and goes whole.
+        let text = format!(
+            "{{\"reason\":\"compiler-artifact\",\"filenames\":[\"/t/debug/build/foo/{A}/out/libfoo-{A}.rlib\"]}}\n\
+             {{\"reason\":\"build-script-executed\",\"out_dir\":\"/t/debug/build/foo/{C}/out\"}}\n\
+             {{\"reason\":\"compiler-artifact\",\"filenames\":[\"/t/debug/build/old-too/{C}/out/x\"]}}\n\
+             {{\"reason\":\"build-finished\",\"success\":true}}\n"
+        );
+        let used = messages(&text).expect("used");
+        assert_eq!(used.hashes, HashSet::from([A.to_owned(), C.to_owned()]));
+        let stale = find(&profile, &used).expect("find");
+        let mut names: Vec<_> = stale.paths.iter().map(|p| p.strip_prefix(&profile).expect("under").display().to_string()).collect();
+        names.sort();
+        assert_eq!(names, [format!("build/foo/{B}"), "build/old".to_owned(), format!("build/old-too/{B}")]);
+        // `notes`, `loose-file` and the units in use; `incremental` and `examples` are not looked at.
+        assert_eq!(stale.kept(), 4);
+        let (count, bytes) = stale.delete().expect("delete");
+        assert_eq!((count, bytes), (3, 3));
+        assert!(profile.join(format!("build/foo/{A}/out")).exists() && profile.join("build/foo/notes").exists());
+        assert!(profile.join(format!("build/old-too/{C}")).exists() && !profile.join("build/old").exists());
+        assert!(profile.join("incremental/foo-1abc/s-1.lock").exists() && profile.join("examples/ex").exists());
+    }
+
+    /// A bare hash is a unit's only under `build/<package>/`: a project directory named like one is not.
+    #[test]
+    fn a_bare_hash_outside_a_unit_directory_names_nothing() {
+        let text = format!(
+            "{{\"reason\":\"compiler-artifact\",\"filenames\":[\"/{B}/target/debug/libfoo-{A}.rlib\",\"/w/build/{B}/x\"]}}\n\
+             {{\"reason\":\"build-finished\",\"success\":true}}\n"
+        );
+        let used = messages(&text).expect("used");
+        assert_eq!(used.hashes, HashSet::from([A.to_owned()]));
+        let only_bare = format!(
+            "{{\"reason\":\"compiler-artifact\",\"filenames\":[\"/{B}/target/debug/foo\"]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+        );
+        assert_eq!(messages(&only_bare).expect_err("no unit is named").kind, Kind::Prune);
+    }
+
+    /// Both layouts in one directory, as when an entry saved by one cargo is used by the next.
+    #[test]
+    fn a_directory_may_hold_both_layouts() {
+        let root = tempdir("both");
+        let profile = root.join("debug");
+        touch(
+            &profile,
+            &[
+                format!("deps/libfoo-{A}.rlib"),
+                format!("deps/libfoo-{B}.rlib"),
+                format!(".fingerprint/foo-{B}/lib-foo"),
+                format!("build/foo-{B}/output"),
+                format!("build/foo/{A}/out/x"),
+                format!("build/foo/{B}/out/x"),
+            ],
+        );
+        let names = deleted(&profile, &hashes([A]));
+        assert_eq!(
+            names,
+            [format!(".fingerprint/foo-{B}"), format!("build/foo-{B}"), format!("build/foo/{B}"), format!("deps/libfoo-{B}.rlib")]
+        );
+    }
+
+    /// Detected from the directory, so a layout of one profile doesn't decide for another.
+    #[test]
+    fn each_profile_directory_has_its_own_layout() {
+        let root = tempdir("per-profile");
+        touch(&root.join("debug"), &[format!("deps/libfoo-{A}.rlib"), format!("deps/libfoo-{B}.rlib")]);
+        touch(&root.join("release"), &[format!("build/foo/{A}/out/x"), format!("build/foo/{B}/out/x")]);
+        assert_eq!(deleted(&root.join("debug"), &hashes([A])), [format!("deps/libfoo-{B}.rlib")]);
+        assert_eq!(deleted(&root.join("release"), &hashes([A])), [format!("build/foo/{B}")]);
+    }
+
+    #[test]
+    fn nothing_that_matches_in_the_new_layout_is_exit_10() {
+        let root = tempdir("split-nothing");
+        touch(&root.join("debug"), &[format!("build/foo/{A}/out/x"), format!("build/bar/{B}/out/x")]);
+        let err = find(&root.join("debug"), &hashes([C])).err().expect("refused");
+        assert_eq!(err.kind, Kind::Prune);
+        assert!(root.join(format!("debug/build/foo/{A}/out/x")).exists());
+    }
+
+    /// A symlink as a package, a unit or `build` itself is not followed: the target outside is never deleted.
+    #[test]
+    fn symlinks_in_the_new_layout_are_not_followed() {
+        let root = tempdir("split-symlink");
+        let profile = root.join("debug");
+        touch(&profile, &[format!("build/foo/{A}/out/x"), format!("build/foo/{B}/out/x")]);
+        touch(&root, &[format!("outside/{B}/out/x"), "outside-unit/out/x".to_owned()]);
+        std::os::unix::fs::symlink(root.join("outside"), profile.join("build/linked")).expect("symlink");
+        std::os::unix::fs::symlink(root.join("outside-unit"), profile.join(format!("build/foo/{C}"))).expect("symlink");
+        let stale = find(&profile, &hashes([A])).expect("find");
+        assert_eq!(stale.paths, [profile.join(format!("build/foo/{B}"))]);
+        stale.delete().expect("delete");
+        assert!(root.join(format!("outside/{B}/out/x")).exists() && root.join("outside-unit/out/x").exists());
+        let linked = root.join("release");
+        std::os::unix::fs::symlink(&profile, &linked).expect("symlink");
+        assert_eq!(find(&linked, &hashes([A])).err().expect("refused").kind, Kind::Usage);
+        // `build` as a symlink is skipped, and what is in `deps` is still judged.
+        let other = root.join("other");
+        touch(&other, &[format!("deps/libfoo-{A}.rlib"), format!("deps/libfoo-{B}.rlib")]);
+        std::os::unix::fs::symlink(root.join("outside"), other.join("build")).expect("symlink");
+        assert_eq!(deleted(&other, &hashes([A])), [format!("deps/libfoo-{B}.rlib")]);
+    }
+
+    /// A binary, an example and a cdylib are reported by a path with no hash: found through the hard link into `out`.
+    #[test]
+    fn a_file_without_a_hash_keeps_the_unit_it_links_to_in_the_new_layout() {
+        let root = tempdir("split-link");
+        let profile = root.join("debug");
+        touch(
+            &profile,
+            &[format!("build/app/{A}/out/app-{A}"), format!("build/app/{B}/out/app-{B}"), format!("build/plug/{C}/out/libplug.so")],
+        );
+        fs::hard_link(profile.join(format!("build/app/{A}/out/app-{A}")), profile.join("app")).expect("link");
+        fs::hard_link(profile.join(format!("build/plug/{C}/out/libplug.so")), profile.join("libplug.so")).expect("link");
+        let unit = |package: &str, target: &str, file: &str| {
+            format!(
+                "{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/p#{package}@0.1.0\",\"target\":{{\"name\":\"{target}\"}},\"filenames\":[\"{}/{file}\"]}}\n",
+                profile.display()
+            )
+        };
+        let text = format!(
+            "{}{}{{\"reason\":\"build-finished\",\"success\":true}}\n",
+            unit("app", "app", "app"),
+            unit("plug", "plug", "libplug.so")
+        );
+        let used = messages(&text).expect("used");
+        assert_eq!(used.loose.len(), 2);
+        assert_eq!(deleted(&profile, &used), [format!("build/app/{B}")]);
+    }
+
+    /// With no link, and for a doc unit, the package's name decides: a package keeps all its units, a doc unit its doc ones.
+    #[test]
+    fn a_unit_with_no_hash_and_no_link_is_kept_by_its_package_name() {
+        let root = tempdir("split-name");
+        let profile = root.join("debug");
+        touch(
+            &profile,
+            &[
+                format!("build/cd-lib/{A}/out/libcd_lib.so"),
+                format!("build/cd-lib/{B}/out/x"),
+                format!("build/my-docs/{A}/fingerprint/doc-lib-my_docs"),
+                format!("build/my-docs/{B}/fingerprint/lib-my_docs"),
+                format!("build/other/{B}/out/x"),
+                format!("build/keep/{C}/out/x"),
+            ],
+        );
+        let unit = |package: &str, file: &str| {
+            format!(
+                "{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/p#{package}@0.1.0\",\"target\":{{\"name\":\"{package}\"}},\"filenames\":[\"{file}\"]}}\n"
+            )
+        };
+        let text = format!(
+            "{}{}{}{{\"reason\":\"build-finished\",\"success\":true}}\n",
+            unit("cd-lib", "/w/target/debug/libcd_lib.so"),
+            unit("my-docs", "/w/target/doc/my_docs/index.html"),
+            unit("keep", &format!("/w/target/debug/build/keep/{C}/out/libkeep-{C}.rlib")),
+        );
+        let used = messages(&text).expect("used");
+        // Not linked: `cd-lib` is known by its name, so its units stay; a doc unit keeps only its `doc-*` one.
+        assert_eq!(deleted(&profile, &used), [format!("build/my-docs/{B}"), "build/other".to_owned()]);
     }
 
     fn tempdir(name: &str) -> PathBuf {
