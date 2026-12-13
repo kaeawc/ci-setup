@@ -116,9 +116,11 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   in its name. In `deps`, `build` and `.fingerprint` of each `--profile-dir` (default `target/debug`; repeatable, give
   those the job built), an entry with such a hash that no message names is deleted. A binary of your own, which has no
   hash in the name cargo reports, is found through its hard link in `deps`. A unit that cargo reports by a path with
-  no hash and no such link (a cdylib) keeps every entry with its package's or target's name, and a `cargo doc` unit its
-  `doc-*` fingerprints: more stays than needed, never less.
-- Every file must end with `build-finished` and `success: true`: a failed or cut-short command doesn't name every unit.
+  no hash and no such link (a cdylib) keeps the `.fingerprint` entries with its package's or target's name, and a
+  `cargo doc` unit (its pages are `.html` files under a `doc` directory) its `doc-*` fingerprints: more stays than
+  needed, never less. Its old files in `deps` and `build` go like any other's.
+- Every `build-finished` message of every file must be `success: true`, and each file needs one: a failed or cut-short
+  command doesn't name every unit.
   A symlinked profile directory is refused, and a symlinked `deps`, `build` or `.fingerprint` is skipped.
 - Nothing else is touched: not `incremental`, not the registry and git caches, and not a name that isn't `name-hash`
   with a lowercase 16-digit hash. If cargo changes how it names files, the entry stays larger or the next build compiles

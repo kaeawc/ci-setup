@@ -223,6 +223,7 @@ impl Job {
             .env("GITHUB_SHA", &self.sha)
             .env("GITHUB_JOB", "test")
             .env("GITHUB_OUTPUT", self.dir.join("output"))
+            .env("GITHUB_PATH", self.dir.join("path"))
             .env("RUNNER_OS", "Linux")
             .env("RUNNER_ARCH", "X64")
             .env("ACTIONS_RESULTS_URL", format!("{}/", self.url))
@@ -236,6 +237,11 @@ impl Job {
 
     pub(crate) fn toolchain(&self) -> PathBuf {
         self.home.join(".rustup/toolchains")
+    }
+
+    /// What the runner added to the `PATH` of the job's later steps.
+    pub(crate) fn path_additions(&self) -> String {
+        fs::read_to_string(self.dir.join("path")).unwrap_or_default()
     }
 
     pub(crate) fn outputs(&self) -> String {
