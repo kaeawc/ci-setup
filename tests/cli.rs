@@ -978,7 +978,11 @@ mod prune {
         let cargo = |args: &[&str]| {
             let mut command = Command::new("rustup");
             command.args(["run", version, "cargo"]).args(args).current_dir(&project);
-            command.env("CARGO_TARGET_DIR", project.join("target")).env("CARGO_INCREMENTAL", "0").env_remove("RUSTC_WRAPPER");
+            command
+                .env("CARGO_HOME", root.join("cargo-home"))
+                .env("CARGO_TARGET_DIR", project.join("target"))
+                .env("CARGO_INCREMENTAL", "0")
+                .env_remove("RUSTC_WRAPPER");
             command.env_remove("RUSTUP_TOOLCHAIN").env_remove("CARGO_BUILD_TARGET").env_remove("RUSTFLAGS");
             command.args(["--offline"]).output().expect("run cargo")
         };

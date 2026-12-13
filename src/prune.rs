@@ -145,6 +145,10 @@ impl Used {
 /// the package's directory. A symlink is neither.
 fn split_units(build: &Path) -> Vec<(PathBuf, PathBuf)> {
     let real_dir = |entry: &fs::DirEntry| entry.file_type().is_ok_and(|t| t.is_dir());
+    // `build` itself, too: a symlink there may lead out of `target`.
+    if !fs::symlink_metadata(build).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
     let packages = fs::read_dir(build).into_iter().flatten().flatten().filter(real_dir);
     let mut units = Vec::new();
     for package in packages {
@@ -764,13 +768,13 @@ mod tests {
         let root = tempdir("split-symlink");
         let profile = root.join("debug");
         touch(&profile, &[format!("build/foo/{A}/out/x"), format!("build/foo/{B}/out/x")]);
-        touch(&root, &[format!("outside/{B}/out/x"), "outside-unit/out/x".to_owned()]);
+        touch(&root, &[format!("outside/foo/{B}/out/x"), "outside-unit/out/x".to_owned()]);
         std::os::unix::fs::symlink(root.join("outside"), profile.join("build/linked")).expect("symlink");
         std::os::unix::fs::symlink(root.join("outside-unit"), profile.join(format!("build/foo/{C}"))).expect("symlink");
         let stale = find(&profile, &hashes([A])).expect("find");
         assert_eq!(stale.paths, [profile.join(format!("build/foo/{B}"))]);
         stale.delete().expect("delete");
-        assert!(root.join(format!("outside/{B}/out/x")).exists() && root.join("outside-unit/out/x").exists());
+        assert!(root.join(format!("outside/foo/{B}/out/x")).exists() && root.join("outside-unit/out/x").exists());
         let linked = root.join("release");
         std::os::unix::fs::symlink(&profile, &linked).expect("symlink");
         assert_eq!(find(&linked, &hashes([A])).err().expect("refused").kind, Kind::Usage);
@@ -779,6 +783,8 @@ mod tests {
         touch(&other, &[format!("deps/libfoo-{A}.rlib"), format!("deps/libfoo-{B}.rlib")]);
         std::os::unix::fs::symlink(root.join("outside"), other.join("build")).expect("symlink");
         assert_eq!(deleted(&other, &hashes([A])), [format!("deps/libfoo-{B}.rlib")]);
+        find(&other, &hashes([A])).expect("find").delete().expect("delete");
+        assert!(root.join(format!("outside/foo/{B}/out/x")).exists());
     }
 
     /// A binary, an example and a cdylib are reported by a path with no hash: found through the hard link into `out`.
