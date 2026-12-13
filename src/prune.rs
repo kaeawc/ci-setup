@@ -360,7 +360,7 @@ mod tests {
         let stale = find(&profile, &used).expect("find");
         let mut names: Vec<_> = stale.paths.iter().map(|p| p.strip_prefix(&profile).expect("under").display().to_string()).collect();
         names.sort();
-        assert_eq!(names, [format!(".fingerprint/my-docs-3333333333333333"), format!(".fingerprint/other-{B}")]);
+        assert_eq!(names, [".fingerprint/my-docs-3333333333333333".to_owned(), format!(".fingerprint/other-{B}")]);
     }
 
     #[test]
