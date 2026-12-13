@@ -16,7 +16,7 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `src/code.rs`: git. The token is only in git's environment.
 - `src/gitdir.rs`: where `.git` really is, through symlinks and for a worktree. No archive may write there.
 - `src/prune.rs`: `ci-setup prune`: what cargo's JSON messages use, and the entries of a profile's `deps`, `build` and
-  `.fingerprint` that it doesn't. Only a name of the shape `name-<16 hex>` is ever deleted: an unknown name is kept.
+  `.fingerprint` that it doesn't. Only a name of the shape `name-<16 hex>` (cargo up to 1.99), or a unit directory `build/<package>/<16 hex>` (1.100), is ever deleted: an unknown name is kept.
 - `src/failure.rs`: the exit codes.
 - `src/say.rs`: all that is printed. It breaks the commands the runner would obey, so nothing prints past it.
 - `src/main.rs`: options, the runner's environment, the parts side by side, rustup after a miss, outputs.

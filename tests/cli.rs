@@ -886,6 +886,128 @@ mod prune {
         assert_eq!(left(&profile).len(), 12);
     }
 
+    /// A `target/debug` of cargo 1.100: no `deps` and no `.fingerprint`, a unit is `build/<package>/<hash>/`.
+    fn split_target(name: &str) -> std::path::PathBuf {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-{name}-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let profile = dir.join("target/debug");
+        for hash in [A, B, OLD] {
+            for path in [format!("build/foo/{hash}/out/libfoo-{hash}.rlib"), format!("build/foo/{hash}/fingerprint/lib-foo")] {
+                fs::create_dir_all(profile.join(&path).parent().expect("parent")).expect("mkdir");
+                fs::write(profile.join(path), "built").expect("write");
+            }
+        }
+        fs::create_dir_all(profile.join("incremental/foo-1abc")).expect("mkdir");
+        profile
+    }
+
+    fn split_messages(file: &Path, hash: &str) {
+        let artifact = format!(
+            r#"{{"reason":"compiler-artifact","filenames":["/x/target/debug/build/foo/{hash}/out/libfoo-{hash}.rlib"],"executable":null,"fresh":true}}"#
+        );
+        fs::write(file, format!("{artifact}\n{{\"reason\":\"build-finished\",\"success\":true}}\n")).expect("write");
+    }
+
+    #[test]
+    fn the_layout_of_cargo_1_100_is_pruned() {
+        let profile = split_target("split");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let (tests, clippy) = (root.join("tests.json"), root.join("clippy.json"));
+        split_messages(&tests, A);
+        split_messages(&clippy, B);
+        let out = prune(root, &profile, &[&tests, &clippy]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("deleted 1 entries"), "{}", String::from_utf8_lossy(&out.stderr));
+        let mut units: Vec<_> = fs::read_dir(profile.join("build/foo")).expect("read").map(|e| e.expect("entry").file_name()).collect();
+        units.sort();
+        assert_eq!(units, [A, B]);
+        assert!(profile.join("incremental/foo-1abc").exists());
+    }
+
+    #[test]
+    fn the_layout_of_cargo_1_100_with_no_hash_the_messages_name_is_exit_10() {
+        let profile = split_target("split-nothing");
+        let root = profile.parent().and_then(Path::parent).expect("root");
+        let file = root.join("m.json");
+        split_messages(&file, "3333333333333333");
+        let out = prune(root, &profile, &[&file]);
+        assert_eq!(out.status.code(), Some(10), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(profile.join(format!("build/foo/{OLD}")).exists());
+    }
+
+    /// Cargo's own layout, whichever toolchains this machine has: the pinned one, and 1.99.1's if rustup has it. A
+    /// toolchain that isn't installed is left out.
+    #[test]
+    fn what_real_cargo_builds_is_pruned_and_the_next_build_compiles_nothing() {
+        let installed =
+            Command::new("rustup").args(["toolchain", "list"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let installed = installed.unwrap_or_default();
+        let mut tried = 0;
+        for version in ["1.99.1", "1.100.1"] {
+            if !installed.lines().any(|line| line.starts_with(version)) {
+                continue;
+            }
+            tried += 1;
+            real_cargo(version);
+        }
+        // The pinned toolchain is always there under rustup: nothing tried would be a test that proved nothing.
+        assert!(tried > 0, "none of 1.99.1 and 1.100.1 is installed under rustup: {installed}");
+    }
+
+    fn real_cargo(version: &str) {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-real-{version}-{}", std::process::id()));
+        drop(fs::remove_dir_all(&root));
+        let project = root.join("p");
+        for (path, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"lab\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = []\n[dependencies]\ndep = { path = \"dep\" }\n[workspace]\n",
+            ),
+            ("build.rs", "fn main() {}\n"),
+            ("src/lib.rs", "pub fn f() -> u8 { dep::d() }\n"),
+            ("src/main.rs", "fn main() { lab::f(); }\n"),
+            ("examples/ex.rs", "fn main() {}\n"),
+            ("tests/t.rs", "#[test]\nfn t() {}\n"),
+            ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n"),
+            ("dep/build.rs", "fn main() {}\n"),
+            ("dep/src/lib.rs", "pub fn d() -> u8 { 1 }\n"),
+        ] {
+            fs::create_dir_all(project.join(path).parent().expect("parent")).expect("mkdir");
+            fs::write(project.join(path), text).expect("write");
+        }
+        let cargo = |args: &[&str]| {
+            let mut command = Command::new("rustup");
+            command.args(["run", version, "cargo"]).args(args).current_dir(&project);
+            command
+                .env("CARGO_HOME", root.join("cargo-home"))
+                .env("CARGO_TARGET_DIR", project.join("target"))
+                .env("CARGO_INCREMENTAL", "0")
+                .env_remove("RUSTC_WRAPPER");
+            command.env_remove("RUSTUP_TOOLCHAIN").env_remove("CARGO_BUILD_TARGET").env_remove("RUSTFLAGS");
+            command.args(["--offline"]).output().expect("run cargo")
+        };
+        let ok = |args: &[&str]| {
+            let out = cargo(args);
+            assert!(out.status.success(), "{version} cargo {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            out
+        };
+        // Two feature sets, so that there is something old; the job then uses `extra`.
+        ok(&["test", "--no-run"]);
+        ok(&["test", "--no-run", "--features", "extra"]);
+        let messages = ok(&["test", "--no-run", "--features", "extra", "--message-format=json"]).stdout;
+        let file = root.join("messages.json");
+        fs::write(&file, messages).expect("write");
+        let profile = project.join("target/debug");
+        let out = prune(&root, &profile, &[&file]);
+        assert_eq!(out.status.code(), Some(0), "{version}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("deleted"), "{version}: {}", String::from_utf8_lossy(&out.stderr));
+        let again = ok(&["test", "--no-run", "--features", "extra"]);
+        let log = String::from_utf8_lossy(&again.stderr);
+        assert!(!log.contains("Compiling"), "{version}: the next build compiled: {log}");
+        // What was pruned is what the next build did not need: the built test still runs.
+        ok(&["test", "--features", "extra"]);
+    }
+
     #[test]
     fn a_disk_that_refuses_is_its_own_error() {
         let profile = target("disk");
