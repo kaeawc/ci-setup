@@ -250,9 +250,13 @@ fn restore(runner: &Runner, want: &Want<'_>, lookup: &Lookup) -> Result<(Outcome
     })?;
     if want.part == Part::Toolchain {
         // An entry can be saved from a job whose rustup had failed.
-        if let Some(top) = stage.tops()?.iter().find(|top| !top.join("bin/rustc").is_file()) {
-            let name = top.file_name().unwrap_or_default().display();
-            return Err(Failure::new(Kind::Damaged, format!("unpacking {}: {name} has no bin/rustc", found.key)));
+        let toolchains = stage.toolchains()?;
+        let damaged = |what| Err(Failure::new(Kind::Damaged, format!("unpacking {}: {what}", found.key)));
+        if toolchains.is_empty() {
+            return damaged("no toolchain is in it".to_owned());
+        }
+        if let Some(bad) = toolchains.iter().find(|dir| !dir.join("bin/rustc").is_file()) {
+            return damaged(format!("{} has no bin/rustc", bad.file_name().unwrap_or_default().display()));
         }
     }
     stage.commit()?;

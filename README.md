@@ -13,8 +13,8 @@ ci-setup: deps: hit: deps-Linux-X64-bench-ca46dc2f37b98696-d7134170…, 220 MB (
 ci-setup: ready (1.26 s)
 ```
 
-(From `scripts/bench.py` on an Apple M3 Max, 2026-12-13, which serves real archives from the same machine: no
-network. Keys shortened here.)
+(From `scripts/bench.py --deps <a project's target directory>` on an Apple M3 Max, 2026-12-13, which serves real
+archives from the same machine: no network. Keys shortened here.)
 
 ## Use
 
@@ -71,7 +71,9 @@ has the key and version the defaults ask for.
 
 An archive is unpacked beside its place and moved there once all of it has been read and its checksum holds, so a
 cut or corrupt one leaves nothing. It may write only to the paths it was saved for: an entry, a hard link or a symlink
-that leads elsewhere is refused.
+that leads elsewhere is refused. A path that reaches the workspace's `.git` is bad usage: a hook saved there would run.
+
+A git command that isn't done after two minutes is stopped. The fetch gets three tries.
 
 The token reaches git through its environment. It is not printed, not written to `.git/config` and not in a command's
 arguments, so a later step that pushes needs its own.
@@ -95,11 +97,11 @@ After several failures it is the code's, then the toolchain's, then the dependen
 
 - Made for github.com's hosted Linux (x86_64, arm64) and macOS (arm64) runners, outside containers. No Windows, no
   GitHub Enterprise Server.
-- Code: one commit, detached. No submodules, no LFS, no sparse checkout.
+- Code: one commit, detached. No submodules, no sparse checkout. LFS files stay pointers.
 - `rust-toolchain.toml` and `Cargo.lock` are read at the top of the repository.
 - Pin a version, such as `1.99.1`: an entry for `stable` would never be refreshed.
 - It doesn't find `Swatinem/rust-cache`'s entries, and nothing trims `target` before it is saved, as rust-cache does.
-- A path can end in `*`, and has no other wildcards.
+- A path can end in `*`, which stands for the rest of one name. There are no other wildcards.
 - When both caches miss it saves little: rustup and cargo do the work.
 
 ## License

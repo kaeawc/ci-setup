@@ -64,6 +64,23 @@ pub(crate) struct Job {
     url: String,
 }
 
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8").trim().to_owned()
+}
+
+fn commit_all(repo: &Path) -> String {
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "--quiet", "--message=one"]);
+    git(repo, &["rev-parse", "HEAD"])
+}
+
 impl Job {
     /// A repository with one commit, and empty caches.
     pub(crate) fn new(name: &str) -> Self {
@@ -77,20 +94,8 @@ impl Job {
         }
         fs::write(repo.join("rust-toolchain.toml"), TOOLCHAIN_FILE).expect("write");
         fs::write(repo.join("Cargo.lock"), "lock 1").expect("write");
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .expect("run git");
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8(out.stdout).expect("UTF-8").trim().to_owned()
-        };
-        git(&["init", "--quiet", "--initial-branch=main"]);
-        git(&["add", "."]);
-        git(&["commit", "--quiet", "--message=one"]);
-        let sha = git(&["rev-parse", "HEAD"]);
+        git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        let sha = commit_all(&repo);
 
         let server = Arc::new(Mutex::new(Server::default()));
         let files = [("rust-toolchain.toml", TOOLCHAIN_FILE), ("Cargo.lock", "lock 1")];
@@ -115,6 +120,13 @@ impl Job {
         let path = self.dir.join("bin").join(name);
         fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Adds a commit with one more file to the repository, and gives its id.
+    pub(crate) fn commit(&self, name: &str, text: &str) -> String {
+        let repo = self.dir.join("server/owner/app");
+        fs::write(repo.join(name), text).expect("write");
+        commit_all(&repo)
     }
 
     /// Adds a cache entry.

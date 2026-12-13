@@ -60,13 +60,26 @@ impl Stage {
         Ok(stage)
     }
 
-    /// What was unpacked, at the top level of each place's parent.
-    pub(crate) fn tops(&self) -> Result<Vec<PathBuf>, Failure> {
-        let list = |dir: &PathBuf| fs::read_dir(dir)?.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>();
-        self.dirs.values().try_fold(Vec::new(), |mut all, dir| {
-            all.extend(list(dir).map_err(|e| disk(dir, &e))?);
-            Ok(all)
-        })
+    /// What was unpacked that goes into a directory called `toolchains`, whichever path above or below it
+    /// the job named: `~/.rustup`, `~/.rustup/toolchains` or `~/.rustup/toolchains/1.*`.
+    pub(crate) fn toolchains(&self) -> Result<Vec<PathBuf>, Failure> {
+        let list = |dir: &Path| match fs::read_dir(dir) {
+            Ok(entries) => entries.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>().map_err(|e| disk(dir, &e)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(Vec::new()),
+            Err(e) => Err(disk(dir, &e)),
+        };
+        let mut all = Vec::new();
+        for (parent, dir) in &self.dirs {
+            if parent.ends_with("toolchains") {
+                all.extend(list(dir)?);
+                continue;
+            }
+            for top in list(dir)? {
+                let below = if top.ends_with("toolchains") { top } else { top.join("toolchains") };
+                all.extend(list(&below)?);
+            }
+        }
+        Ok(all)
     }
 
     /// Moves everything in place. Directories that exist are filled, and files in them replaced.

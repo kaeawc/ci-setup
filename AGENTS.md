@@ -44,11 +44,13 @@ cargo fmt --check && cargo lint && cargo t
 CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos. `ci` is the one check to
 require.
 
-## Release
+## Releasing
 
-A push to main with a new version in `Cargo.toml` is a release (`.github/workflows/release.yml`). The action can only
-pin a release that exists, so it takes a second pull request: put the version and the three SHA-256s from the release's
-`.sha256` files in `binary.json`. Users pin that commit.
+Merging a version change publishes it, so it needs the owner's yes first, unless the version is only faster. Read
+[RELEASING.md](RELEASING.md), which is the same in every tool.
+
+Here a release takes a second pull request, because the action can only pin a release that exists: put the version and
+the three SHA-256s from the release's `.sha256` files in `binary.json`. Users pin that commit.
 
 ## Main is red
 
@@ -61,8 +63,9 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 ## Next
 
-1. Run `Try`, and the Release workflow by hand, which builds and publishes nothing. If the musl builds fail, the
-   `[env]` in `.cargo/config.toml` is not enough: install musl-tools in the release.
+1. Run `Try`. Once it passes, open the pull request that adds `.github/workflows/release.yml`. Its own run builds
+   every binary and publishes nothing; merging it releases 0.1.0. If the musl builds fail, the `[env]` in
+   `.cargo/config.toml` is not enough: install musl-tools in the release.
 2. Fill `binary.json` after the first release. Until then the action stops with exit code 1.
 3. Number of connections and size of a part (`WORKERS`, `PART`), measured on a runner.
 4. Jobs in containers: another home, another workspace, and git's `safe.directory`.

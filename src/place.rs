@@ -30,17 +30,17 @@ pub(crate) struct Spot {
 
 impl Places {
     pub(crate) fn parse(lines: &[&str], home: &Path, workspace: &Path) -> Result<Self, String> {
-        let places = lines.iter().map(|l| parse(l, home, workspace)).collect::<Result<_, _>>()?;
-        Ok(Self { places, workspace: workspace.to_owned() })
+        let workspace = normal(workspace);
+        let places = lines.iter().map(|l| parse(l, home, &workspace)).collect::<Result<_, _>>()?;
+        Ok(Self { places, workspace })
     }
 
     /// Where the entry `name` goes, or `None` if that is outside every place.
     pub(crate) fn locate(&self, name: &Path) -> Option<Spot> {
         let path = normal(&self.workspace.join(name));
         self.places.iter().find_map(|place| {
-            let inner = path.strip_prefix(&place.parent).ok()?;
-            let Some(Component::Normal(first)) = inner.components().next() else { return None };
-            place.covers(first).then(|| Spot { parent: place.parent.clone(), inner: inner.to_owned() })
+            let inner = place.inner(&path)?;
+            Some(Spot { parent: place.parent.clone(), inner: inner.to_owned() })
         })
     }
 
@@ -61,6 +61,21 @@ impl Places {
 }
 
 impl Place {
+    /// The place's own name and what is below it, for a path in this place.
+    fn inner<'p>(&self, path: &'p Path) -> Option<&'p Path> {
+        let inner = path.strip_prefix(&self.parent).ok()?;
+        let Some(Component::Normal(first)) = inner.components().next() else { return None };
+        self.covers(first).then_some(inner)
+    }
+
+    /// Whether the place holds `dir`, or is in it. Ignores case, as disks on macOS do.
+    fn touches(&self, dir: &Path) -> bool {
+        let lower = |path: &Path| PathBuf::from(path.as_os_str().to_ascii_lowercase());
+        let place = Self { parent: lower(&self.parent), name: self.name.to_ascii_lowercase(), any_ending: self.any_ending };
+        let dir = lower(dir);
+        place.parent.starts_with(&dir) || place.inner(&dir).is_some()
+    }
+
     fn covers(&self, name: &OsStr) -> bool {
         if self.any_ending { name.as_encoded_bytes().starts_with(self.name.as_encoded_bytes()) } else { name == self.name }
     }
@@ -71,22 +86,31 @@ fn parse(line: &str, home: &Path, workspace: &Path) -> Result<Place, String> {
     if stem.contains(['*', '?', '[', ']']) || line.starts_with(['!', '#']) {
         return Err(format!("{line}: only a path, or a path ending in one `*`, works here"));
     }
-    let full = match stem.strip_prefix('~') {
-        Some("") => home.to_owned(),
-        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
-        _ => workspace.join(stem),
+    let absolute = |path: &str| {
+        normal(&match path.strip_prefix('~') {
+            Some("") => home.to_owned(),
+            Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+            _ => workspace.join(path),
+        })
     };
-    let full = if any_ending && stem.ends_with('/') {
-        return Err(format!("{line}: name at least the start of what `*` stands for"));
+    let (parent, name) = if any_ending {
+        // `*` ends one name. `.cargo/.*` is what starts with a dot in `.cargo`, not what starts with `.cargo`.
+        let (dir, start) = stem.split_at(stem.rfind('/').map_or(0, |slash| slash + 1));
+        if start.is_empty() {
+            return Err(format!("{line}: name at least the start of what `*` stands for"));
+        }
+        (absolute(dir), start.into())
     } else {
-        normal(&full)
+        let full = absolute(stem);
+        let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
+            return Err(format!("{line}: not a path a cache can fill"));
+        };
+        (parent.to_owned(), name.to_owned())
     };
-    let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
-        return Err(format!("{line}: not a path a cache can fill"));
-    };
-    let place = Place { parent: parent.to_owned(), name: name.to_owned(), any_ending };
-    if workspace.starts_with(&full) {
-        return Err(format!("{line}: holds the workspace, which git is writing at the same time"));
+    let place = Place { parent, name, any_ending };
+    // An archive that could write here could leave a hook, and git runs it.
+    if place.touches(&workspace.join(".git")) {
+        return Err(format!("{line}: reaches the workspace's .git, which belongs to git alone"));
     }
     Ok(place)
 }
@@ -151,6 +175,30 @@ mod tests {
             "../../../../../../../../etc/passwd",
         ] {
             assert_eq!(located(&p, name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_star_ends_one_name() {
+        let p = places(&["~/.cargo/.*", "~*"]);
+        for name in ["/home/runner/.cargo/bin/rustc", "/home/runner/.cargo-other/x", "/home/runner/.cargo", "/home/runner2/x"] {
+            assert_eq!(located(&p, name), None, "{name}");
+        }
+        assert_eq!(located(&p, "/home/runner/.cargo/.crates.toml").as_deref(), Some("/home/runner/.cargo|.crates.toml"));
+        assert_eq!(located(&p, "~x").as_deref(), Some("/home/runner/work/app/app|~x"));
+        assert_eq!(located(&places(&["/op*"]), "/opt/x").as_deref(), Some("/|opt/x"));
+    }
+
+    #[test]
+    fn never_reaches_the_workspaces_git() {
+        for workspace in ["/home/runner/work/app/app", "/home/runner/work/app/./app/"] {
+            let parse = |line| Places::parse(&[line], Path::new("/home/runner"), Path::new(workspace)).map(drop);
+            for bad in ["~/wo*", "~/work/app/a*", "~/WORK/*a", "~/Wo*", ".*", ".g*", ".git", ".GIT", ".git/hooks", ".git/ho*", "../ap*"] {
+                assert!(parse(bad).is_err(), "{bad} {workspace}");
+            }
+            for ok in [".gith*", ".github", "~/work/app/app2*", "vendor/x/.git", "~/works"] {
+                assert_eq!(parse(ok), Ok(()), "{ok} {workspace}");
+            }
         }
     }
 

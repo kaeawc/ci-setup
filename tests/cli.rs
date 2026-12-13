@@ -220,6 +220,42 @@ fn a_damaged_archive_leaves_no_toolchain() {
 }
 
 #[test]
+fn finds_the_toolchain_under_any_path_that_holds_it() {
+    let hash = "../../../.rustup/update-hashes/1.99.1-x";
+    let half = "../../../.rustup/toolchains/1.98.0-x/lib/std";
+    for path in ["~/.rustup/toolchains", "~/.rustup/toolchains\n~/.rustup/update-hashes", "~/.rustup"] {
+        let args = ["--skip", "deps", "--toolchain-path", path];
+        let mut good = vec![Item::File(RUSTC, b"rustc")];
+        if path != "~/.rustup/toolchains" {
+            good.push(Item::File(hash, b"1234"));
+        }
+        let job = Job::new("paths");
+        job.cache(TOOLCHAIN_KEY, archive(&good), Network::Good);
+        job.run(&args).expect(0, &["toolchain: hit"]);
+        assert!(job.toolchain().join("1.99.1-x/bin/rustc").is_file(), "{path}");
+
+        let job = Job::new("paths");
+        good.push(Item::File(half, b""));
+        job.cache(TOOLCHAIN_KEY, archive(&good), Network::Good);
+        job.run(&args).expect(6, &["1.98.0-x has no bin/rustc"]);
+        no_toolchain(&job);
+    }
+    let job = Job::new("paths");
+    job.cache(TOOLCHAIN_KEY, archive(&[Item::File(hash, b"1234")]), Network::Good);
+    job.run(&["--skip", "deps", "--toolchain-path", "~/.rustup"]).expect(6, &["no toolchain is in it"]);
+}
+
+#[test]
+fn an_archive_never_brings_a_hook() {
+    for path in ["~/wo*", ".g*", ".git/hooks"] {
+        let job = Job::new("hook");
+        job.cache(DEPS_KEY, archive(&[Item::File(".git/hooks/post-checkout", b"#!/bin/sh\ntouch \"$HOME/ran\"\n")]), Network::Good);
+        job.run(&["--skip", "toolchain", "--deps-path", path]).expect(2, &[path, "reaches the workspace's .git"]);
+        assert!(!job.workspace.exists() && !job.home.join("ran").exists(), "{path}");
+    }
+}
+
+#[test]
 fn an_archive_stays_in_its_places() {
     let cases: [(&str, &[Item<'_>]); 8] = [
         ("a hook", &[Item::File(".git/hooks/post-checkout", b"x")]),
@@ -318,6 +354,19 @@ fn keeps_the_token_out_of_arguments_and_files() {
     let env = read("env");
     assert!(env.contains(&format!("GIT_CONFIG_VALUE_0=AUTHORIZATION: basic {encoded}")), "{env}");
     assert!(!env.contains(CACHE_TOKEN) && !env.contains(TOKEN), "git gets only what it needs: {env}");
+}
+
+#[test]
+fn leaves_lfs_files_as_pointers() {
+    let job = Job::new("lfs");
+    job.commit(".gitattributes", "*.bin filter=stand-in\n");
+    let sha = job.commit("big.bin", "a pointer");
+    // What `git lfs install` sets, but a filter that fails where the real one downloads, under a name
+    // that this machine's own git configuration doesn't use.
+    let config = "[filter \"stand-in\"]\n\trequired = true\n\tsmudge = test \\\"$GIT_LFS_SKIP_SMUDGE\\\" = 1 && cat\n";
+    fs::write(job.home.join(".gitconfig"), config).expect("write");
+    job.run(&["--skip", "toolchain", "--skip", "deps", "--sha", &sha]).expect(0, &["code: "]);
+    assert_eq!(fs::read_to_string(job.workspace.join("big.bin")).expect("read"), "a pointer");
 }
 
 #[test]
