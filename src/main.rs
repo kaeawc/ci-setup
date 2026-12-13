@@ -180,7 +180,7 @@ fn ready(runner: &Runner, code: &Code<'_>, wants: &[Want<'_>], cache_failure: Ca
                         Ok(lookup) => restore(runner, want, lookup),
                         Err(f) => Err(f.clone()),
                     };
-                    let why = restored.as_ref().err().map(ToString::to_string).unwrap_or_default();
+                    let why = restored.as_ref().err().map_or_default(ToString::to_string);
                     (want, lookup.ok(), report(want.part.name(), start, restored), why)
                 })
             })
