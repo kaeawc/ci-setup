@@ -48,8 +48,11 @@ write more because a job would otherwise lose its cache.
 cargo fmt --check && cargo lint && cargo t
 ```
 
-CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos. `ci` is the one check to
-require.
+CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos, and three of the sibling tools:
+[repo-rules](https://github.com/kaeawc/repo-rules) on `repo-rules.toml`, and on a pull request
+[lock-rules](https://github.com/kaeawc/lock-rules), which shows what it does to `Cargo.lock`, and
+[release-plan](https://github.com/kaeawc/release-plan), which says whether merging it releases a version. `ci` is the one
+check to require.
 
 ## Releasing
 

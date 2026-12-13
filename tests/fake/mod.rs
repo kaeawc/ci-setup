@@ -321,7 +321,7 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
         part(&mut server, path, &header("range").expect("a range"))
     };
     drop(server);
-    let range = range.map(|r| format!("Content-Range: {r}\r\n")).unwrap_or_default();
+    let range = range.map_or_default(|r| format!("Content-Range: {r}\r\n"));
     let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{range}Connection: close\r\n\r\n", reply.len());
     let mut to = &stream;
     let _ = to.write_all(head.as_bytes()).and_then(|()| to.write_all(&reply[..send]));
