@@ -1,9 +1,9 @@
 {
   "releases": "https://github.com/tinkworks/ci-setup/releases/download",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "sha256": {
-    "x86_64-unknown-linux-musl": "18bb00cba1fa60c83b82ec967b1e5506585a303540dc4bb23d3c9aeb69287643",
-    "aarch64-unknown-linux-musl": "7d203c3fda03ba331e29c96fc59f18c6d6c6b9211b1c853f7d265e6dd11d3828",
-    "aarch64-apple-darwin": "d7f8d1c790ffa193b56da706c69b00af739cbf49902bc6ad610cd64d8edc25e0"
+    "x86_64-unknown-linux-musl": "90f5767bedc9d5acc3d01c7f3ecc2bfaaaba87a3a4c3b8d9a4c45b8f65f30d5c",
+    "aarch64-unknown-linux-musl": "67d5c8321003d405f873ea452a721f1d54a50d3337c98bc6f81e3afd584f2d1a",
+    "aarch64-apple-darwin": "20f9b8676a6d4114bbedfe7f6242944af7a7b9fe44eb510eb85e8edde4975b19"
   }
 }
