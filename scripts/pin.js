@@ -3,10 +3,11 @@
 // workflow's API answers come in as files, so the logic is tested without GitHub.
 //
 //   node scripts/pin.js render <version> <dist dir> <old binary.json>   prints the new binary.json
-//   node scripts/pin.js check <version> <directory> <dist dir>          fails unless the directory's binary.json
-//                                                                       pins <version> and the archives' checksums
-//   node scripts/pin.js tag <version> <matching-refs.json>              prints the commit of tag v<version>, or nothing
-//   node scripts/pin.js same <version> <matching-refs.json> <commit>   fails if tag v<version> exists on another commit
+//   node scripts/pin.js tag <version> <matching-refs.json>              prints what tag v<version> is on, or nothing:
+//                                                                       `commit <sha>` for a lightweight tag, `tag <sha>`
+//                                                                       (the tag object) for an annotated one
+//   node scripts/pin.js peel <version> <tag.json>                       prints the commit an annotated tag object
+//                                                                       (the API's git/tags/<sha> answer) is on
 //   node scripts/pin.js reuse <version> <dist dir> <release sha> <commit.json> <tree.json> <old binary.json>
 //                                                                       fails unless that commit may be reused as the tag's:
 //                                                                       its tree is the release commit's with only binary.json
@@ -43,23 +44,26 @@ function render(version, dist, old) {
   return `${JSON.stringify(pin, null, 2)}\n`;
 }
 
-function check(version, file, dist) {
-  const pin = readJson(file);
-  if (pin.version !== version) throw new Error(`binary.json pins ${pin.version}, not ${version}`);
-  const built = archives(version, dist);
-  for (const target of TARGETS) {
-    if (!SHA256.test(pin.sha256?.[target] ?? "")) throw new Error(`binary.json has no SHA-256 for ${target} at ${version}`);
-    if (pin.sha256[target] !== built[target]) throw new Error(`binary.json's SHA-256 for ${target} is not the built archive's`);
-  }
-}
-
-/** The commit a `git/matching-refs/tags/v<version>` answer names for exactly that tag. */
+/**
+ * What a `git/matching-refs/tags/v<version>` answer names for exactly that tag: `commit <sha>` (a lightweight tag,
+ * as releases before 0.3.3 made), `tag <sha>` (an annotated one, as the Release workflow makes now: its tag object,
+ * which `peel` turns into the commit), or nothing.
+ */
 function tag(version, refs) {
   const ref = readJson(refs).find((entry) => entry.ref === `refs/tags/v${version}`);
   if (!ref) return "";
-  // An annotated tag would make the tag object, not its commit, the thing to verify: we only create lightweight ones.
-  if (ref.object?.type !== "commit" || !SHA1.test(ref.object.sha)) throw new Error(`tag v${version} is not a lightweight tag of a commit`);
-  return ref.object.sha;
+  const { type, sha } = ref.object ?? {};
+  if ((type !== "commit" && type !== "tag") || !SHA1.test(sha ?? "")) throw new Error(`tag v${version} is on ${type} ${sha}, not on a commit or a tag object`);
+  return `${type} ${sha}`;
+}
+
+/** The commit an annotated tag v<version> is on, from the API's git/tags/<sha> answer: never another tag object. */
+function peel(version, tagFile) {
+  const object = readJson(tagFile);
+  if (object.tag !== `v${version}`) throw new Error(`the tag object ${object.sha} is ${object.tag}, not v${version}`);
+  const { type, sha } = object.object ?? {};
+  if (type !== "commit" || !SHA1.test(sha ?? "")) throw new Error(`tag v${version} is on ${type} ${sha}, not on a commit`);
+  return sha;
 }
 
 const gitHash = (kind, body) => createHash("sha1").update(Buffer.concat([Buffer.from(`${kind} ${body.length}\0`), body])).digest("hex");
@@ -102,21 +106,14 @@ function reuse(version, dist, release, commitFile, treeFile, old) {
   }
 }
 
-/** A tag that exists already has to be on the pinning commit this run made. */
-function same(version, refs, commit) {
-  const tagged = tag(version, refs);
-  if (tagged && tagged !== commit) throw new Error(`tag v${version} is on ${tagged}, not on this run's pinning commit ${commit}`);
-}
-
 try {
   const [command, version, ...rest] = process.argv.slice(2);
-  if (!version) throw new Error("usage: pin.js render|check|tag|same|reuse <version> ...");
+  if (!version) throw new Error("usage: pin.js render|tag|peel|reuse <version> ...");
   if (command === "render" && rest.length === 2) process.stdout.write(render(version, rest[0], rest[1]));
-  else if (command === "check" && rest.length === 2) check(version, join(rest[0], "binary.json"), rest[1]);
   else if (command === "tag" && rest.length === 1) process.stdout.write(tag(version, rest[0]));
-  else if (command === "same" && rest.length === 2) same(version, rest[0], rest[1]);
+  else if (command === "peel" && rest.length === 1) process.stdout.write(peel(version, rest[0]));
   else if (command === "reuse" && rest.length === 5) reuse(version, ...rest);
-  else throw new Error("usage: pin.js render|check|tag|same|reuse <version> ...");
+  else throw new Error("usage: pin.js render|tag|peel|reuse <version> ...");
 } catch (error) {
   console.error(`::error::${error.message}`);
   process.exitCode = 1;

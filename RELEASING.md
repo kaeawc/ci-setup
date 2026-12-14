@@ -1,75 +1,141 @@
 # Releasing
 
-Merging a pull request that raises `version` in `Cargo.toml` releases that version: binaries on GitHub, then
-the crate on crates.io. Nobody runs `cargo publish`, and no token is stored anywhere.
+A release is started by hand: run the `Release` workflow on `main` (Actions, Release, Run workflow, or
+`gh workflow run release.yml`). It tags a commit that is already on `main`, exactly as it is, builds the binaries,
+makes the GitHub release, publishes the crate on crates.io, and opens a pull request that moves `main` to the next
+version. Nobody runs `cargo publish`, and no crates.io token is stored anywhere. Merging a pull request never
+releases anything.
 
-This file and `.github/workflows/release.yml` are the same in every tool made from tinkworks/rust-build. Change them
-there (`.claude/skills/new-tool/release/`) and copy them to all the tools, never in one tool alone.
+This file and `.github/workflows/release.yml` are the same in every tool made from tinkworks/rust-build. Change
+them there (`.claude/skills/new-tool/`) and copy them to all the tools with `releases.py add`, never in one tool
+alone.
+
+The workflow reads GitHub and writes to it; [release-plan](https://github.com/tinkworks/release-plan) makes its
+decisions, at the version `main`'s `ci/tools.txt` pins (0.4.0 or later): `lock` what to do about a lock, `pick`
+which commit to release, `bump` the version `main` moves to, and, in `ci.yml`, `scope` whether the bump pull
+request only moves versions. Its README says exactly what each one answers.
 
 ## Who decides
 
 Whoever maintains the tool, a person or an agent, releases without asking once both are true:
 
-- **It is ready.** `ci` is green, and someone who didn't write the changes has reviewed everything since the last
-  release and found nothing blocking.
-- **It has proven its value.** It ran on a real repository, and the release pull request shows what it caught or how
+- **It is ready.** `ci` is green at the commit that will be released, and someone who didn't write the changes has
+  reviewed everything since the last release and found nothing blocking.
+- **It has proven its value.** It ran on a real repository, and whoever releases can show what it caught or how
   much time it saved. For a version that is only faster, that is the measured gain, with everything else unchanged.
 
 The owner decides everything else: a crate's first publish, secrets, repository settings and licenses.
 
-## Release a version
+## The version
 
-1. Branch `release-X.Y.Z` from `main`. Change only the version: in `Cargo.toml`, in `Cargo.lock`, and where the
-   README pins it. Raise the last number, or the middle one when something a caller relies on breaks.
-2. Open a pull request called `Release X.Y.Z`. Say what someone using the tool will notice since the last
-   release, and first of all any answer, flag or exit code that changed.
-3. Merge it once `ci` is green. That is the release.
-4. Check that it arrived: the `Release` run is green, the GitHub release has three archives with a checksum
-   each, and crates.io shows the version.
+`main` always carries the next version: the one the next release will have. After each release, the bump pull
+request raises it to the next patch version. A pull request that breaks something a caller relies on (an answer,
+a flag, an exit code) raises the middle number itself, in the same pull request; the bump keeps a version that is
+already higher.
 
-Before anything is published, the run repeats CI at the merged commit and builds the crate from its package.
-Then, in this order: the `pin` job, which is only for a tool with a `binary.json` (an action) and is skipped without
-one, makes the pinning commit; the `release` job checks that commit pins this version with the archives' checksums,
-creates the `v<version>` tag on it and right after the GitHub release (`--verify-tag`), so no tag exists without its
-files; then crates.io. Without a `binary.json`,
-`release` creates the tag on the merged commit. The pinning commit is the merged commit's child and changes only
-`binary.json`: the archives are built from the merged commit, so their checksums can't be in it. Nothing is pushed
-to `main`, so code merged after the release can't get under the tag, and no ruleset needs a bypass. Whoever pins
-`@v<version>`, or its commit, runs that release's binary, and Dependabot's update to the next release does the same.
+## What a release does
 
-Then, for a tool with an action, a normal pull request "Pin release X in the action" copies the tag's `binary.json`
-to `main`. Until it merges `main` runs the previous binary, which `index.js` warns about.
+1. **It picks C.** C is the newest commit of `main` whose own CI run, the `ci.yml` run of the push that made it,
+   passed: the latest attempt of that run, at exactly that commit. A run started by hand doesn't count, and
+   neither does a cancelled run (a newer push replaced it). If the tip's run hasn't finished, the release waits
+   for it, up to 45 minutes, and refuses if it still hasn't (dispatch again once it has). So `main` may be red at
+   its tip: the release takes the last commit that was green on its own. The release refuses a C more than 10
+   commits or 24 hours behind the tip, unless you give `override` with the reason; the repository variables
+   `RELEASE_MAX_COMMITS` and `RELEASE_MAX_HOURS` change the limits. Give `require` with the full SHA of a commit
+   of `main`, such as a security fix, and the release refuses a C that isn't it or after it. C's version has to
+   be above every tag. The release notes list the merges after C that are left out.
+2. **It takes the lock.** The lock is the branch `release-in-progress`, on a commit of its own: a child of C,
+   with C's files, whose message names the run (`release lock: run <id>`). Creating it fails if it exists, so only
+   one release runs at a time. Every later job first checks that its run still holds the lock, and stops if not.
+   A lock that is there already is first put to `release-plan lock` (see "When a release fails").
+3. **It checks C again, under the lock**, with `pick` on C alone and the tags GitHub has then. If a newer release
+   went out in the meantime, the run deletes its lock and stops.
+4. **It builds** the three archives, and the crate from its package.
+5. **It tags C** `v<version>`, with the App's token, then makes the GitHub release. The tag is annotated
+   `release: run <id>`: on GitHub a job can push a tag and still fail, so only the tag says which run released a
+   version, and a later run asks it. A tool with an action (a `binary.json` and `scripts/pin-binary.sh`) tags C's
+   pinning child instead: C with only `binary.json` changed to this version and the archives' checksums, which
+   can't be in the tree they are built from. Whoever pins `@v<version>` runs that release's binary.
+6. **It publishes the crate** on crates.io. A version that is already there is skipped.
+7. **It opens the bump pull request** from the branch `release-bump`, written on `main`'s tip as it is then.
+   `release-plan bump` moves the version to the higher of `main`'s and the released one's next patch
+   (`Cargo.toml` and `Cargo.lock`) and raises the README's pins written `<name>@X.Y.Z` below the version just
+   released to it; for a tool with an action the workflow copies the tag's `binary.json`. Its `ci` checks only
+   that the diff moves versions (`release-plan scope`, run from `main`'s pin: a tool with an action may change
+   `binary.json` only to the copy at the highest tag), so it can merge while `main` is red; anything else in it,
+   or a `main` whose release-plan has no `scope`, gets a full CI run.
+
+The lock stays until `main` carries a version above the released one. Merge the bump pull request; the next
+dispatch sees that and deletes the lock. A release whose bump changes nothing deletes it at once.
 
 ## When a release fails
 
-Rerun only the failed jobs of the same run, within 30 days: `gh run rerun <run id> --failed`. Never rerun all of
-them: once the tag exists, that run skips crates.io.
+Each run's summary says what it did. A failure before the tag deletes the lock, and nothing is out. A failure
+after the tag keeps the lock, and the next dispatch finishes that release before anything else.
 
-- **No tag yet:** nothing is out. If a rerun doesn't help, fix the code with a pull request that also raises the
-  version, or revert the version change to give up. Don't leave it: until then, any merge that touches
-  `Cargo.toml` or `release.yml`, even a dependency update, releases the version.
-- **Tagged, but no release:** the rerun reuses the tag, if it is the pinning commit of this run (its tree is the merged
-  commit's with only `binary.json` replaced), and completes the release. The build artifacts are kept 30 days, as long as a rerun is allowed. Any other commit under the tag is an error: tags are never moved or deleted, so release
-  a fixed version. The same check runs before assets go to a release that exists already.
-- **A rerun fails at the `release` job's checkout, the pinning commit can't be fetched:** GitHub prunes a commit no
-  ref points to after a while, and `--failed` keeps reusing the `pin` job's recorded commit. Rerun the `pin` job
-  and those after it: `gh run rerun <run id> --job <pin job id>` (`gh run view <run id> --json jobs` lists the ids).
-  It reuses the tag's commit if the tag exists, otherwise it makes a new pinning commit.
-- **Tagged, but not on crates.io:** the rerun publishes it, and does nothing if it is already there.
-- **A bad version is out:** release a fixed one. Tags and published versions never change. The owner can
-  `cargo yank` the bad one, which keeps new projects from picking it up.
+A failed job deletes its run's lock only when `release-plan lock`, asked as another run would ask, says
+`delete`: when the version has no tag, or its tag names another run and `main` is past that version. A tag that
+names the run keeps the lock. A dispatch that finds another run's lock asks `lock` too, and does what it says:
+
+| The lock | The dispatch |
+| --- | --- |
+| A run that hasn't finished, or can't be read, or a lock that names no run | Refuses |
+| A finished run, and its version has no tag | Deletes the lock and releases |
+| A finished run, its tag names it, and it failed | Re-runs that run's failed jobs, and refuses |
+| A finished run, its tag names it, it succeeded, and `main` isn't past its version | Re-runs its `bump` job, and refuses |
+| A finished run, its tag names it, it succeeded, and `main` is past its version | Deletes the lock and releases |
+| A finished run, its version's tag names another run, and `main` is past that version | Deletes the lock and releases |
+| A finished run, its version's tag names another run and `main` isn't past it, or names no run | Refuses: a person finishes that release, then deletes the lock |
+
+- **"another release took the lock first" or "holds the lock and is in_progress":** a release is running. Wait for
+  it, then dispatch again.
+- **A failure before the tag** (in `pick`, `build`, `package`, or `release` before its tag step): nothing is
+  out and the lock is gone. Fix the cause and dispatch again; re-running that run's jobs stops at once, since it
+  no longer holds the lock. Without a tag, the version is free.
+- **No green commit within the limits:** fix `main`, or dispatch with `override` and the reason.
+- **"the tip's own CI run hasn't finished":** it was still running after 45 minutes. Dispatch again once it
+  finishes.
+- **"isn't above the highest tag":** C's version was released already. The bump pull request of that release
+  hasn't merged: merge it, or raise the version on `main`.
+- **A failure after the tag** (the GitHub release, crates.io or the bump): the version is out, or partly. Re-run
+  the failed jobs of that run (`gh run rerun <run id> --failed`), or dispatch again, which does the same. The tag
+  step counts a tag that names its run as done, the GitHub release gets its files again, and crates.io skips a
+  version it has.
+- **The bump pull request conflicts, or `main` moved under it:** re-run that run's `bump` job, or dispatch again,
+  which does it while the lock is held. It is written again on the new tip.
+- **A runner died, or a run was cancelled:** the next dispatch finds the finished run's lock. Without its tag, it
+  deletes the lock and goes on; with a tag that names that run, it re-runs that run's failed jobs and stops.
+- **A run older than 30 days can't be re-run.** If it holds the lock with its tag: make the missing parts by hand
+  (the GitHub release, `cargo publish` by the owner, the bump), then delete `release-in-progress`.
+- **`release-in-progress` isn't a lock this workflow made:** someone pushed that branch. Delete it.
+- **A tag on another commit, or one that names another run or none** (a lightweight tag, or one made by hand):
+  tags never move or get deleted. Raise the version on `main` and release that. If a lock waits on such a tag,
+  finish that release by hand, then delete `release-in-progress`.
+- **A bad version is out:** release a fixed one. The owner can `cargo yank` the bad one, which keeps new projects
+  from picking it up.
+
+A pull request that changes `release.yml` runs it as a dry run: it builds everything at the pull request and
+takes no lock, makes no tag and publishes nothing.
 
 ## Setting up a new tool
 
 Once, by the owner:
 
-1. Before the release files are merged: on GitHub, protect `main` and tags with the same rules as the other
-   tools, and add an environment called `crates-io` that only `main` can use.
-   The tag ruleset has to allow creating a tag and refuse moving or deleting one.
-2. Merge them with version 0.1.0. The run makes the GitHub release, and only warns about crates.io: trusted publishing can't
-   create a crate.
-3. Publish that commit by hand, with a crates.io token that can only publish new crates and expires in a day.
+1. On GitHub, protect `main` the same way as the other tools, and turn on "Automatically delete head branches"
+   (Settings, General), so `release-bump` goes when its pull request merges.
+2. Install the organization's GitHub App on the repository, with contents and pull requests read and write, and add
+   its id and private key as the secrets `GH_APP_ID` and `GH_APP_PRIVATE_KEY`. The release tags and opens the bump
+   pull request with its token, because checks don't run on a pull request opened with the workflow's own token.
+   Without them, a release fails in its first job, before it takes the lock.
+3. Add a tag ruleset for `v*` that refuses moving or deleting a tag, and lets the App create one. The release
+   makes annotated tags; don't tag a version by hand.
+4. Add an environment called `crates-io` that only `main` can use.
+5. Pin release-plan 0.4.0 or later in `ci/tools.txt` (`releases.py pin`).
+6. Optional: the repository variables `RELEASE_MAX_COMMITS` (10) and `RELEASE_MAX_HOURS` (24).
+7. Merge the release files with version 0.1.0 and dispatch Release. It makes the GitHub release, and only warns
+   about crates.io: trusted publishing can't create a crate.
+8. Publish that commit by hand, with a crates.io token that can only publish new crates and expires in a day.
    Revoke it afterwards.
-4. In the crate's settings on crates.io, add a trusted publisher: this repository, workflow `release.yml`,
+9. In the crate's settings on crates.io, add a trusted publisher: this repository, workflow `release.yml`,
    environment `crates-io`. Then turn on "Require trusted publishing for all new versions", so that a leaked token
    can't publish.

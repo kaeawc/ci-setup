@@ -26,7 +26,9 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   sibling tools' versions and SHA-256s that this release names.
 - `tests/cli.rs`, `tests/fake/`: the built binary and the action against a fake GitHub on this machine. Needs git
   and node.
-- `scripts/pin-binary.sh`, `scripts/tag-release.sh`, `scripts/pin.js`: the release run's pinning commit, its tag and the checks on them.
+- `scripts/pin-binary.sh`, `scripts/pin.js`: the release run's pinning commit, and the checks on a tag that exists already.
+- `scripts/pinned-binary.sh`, `ci/tools.txt`, `ci/tools.sha256`: the released release-plan that the Release workflow
+  and ci.yml's `scope` job run.
 - `scripts/bench.py`: times it against the same work one after another, from a server on this machine.
 - `.github/workflows/try.yml`: by hand, the same against GitHub's own cache service.
 
@@ -56,21 +58,26 @@ cargo fmt --check && cargo lint && cargo t
 ```
 
 CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos, and three of the sibling tools:
-[repo-rules](https://github.com/tinkworks/repo-rules) on `repo-rules.toml`, and on a pull request
-[lock-rules](https://github.com/tinkworks/lock-rules), which shows what it does to `Cargo.lock`, and
-[release-plan](https://github.com/tinkworks/release-plan), which says whether merging it releases a version. `ci` is the one
-check to require.
+[repo-rules](https://github.com/tinkworks/repo-rules) on `repo-rules.toml`, on a pull request
+[lock-rules](https://github.com/tinkworks/lock-rules), which shows what it does to `Cargo.lock`, and on the release's
+bump pull request [release-plan](https://github.com/tinkworks/release-plan) `scope`, which skips the build when it only
+moves versions. `ci` is the one check to require.
 
 ## Releasing
 
-Merging a version change publishes it. Do it without asking once the version is ready and has proven its value:
-[RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes.
+Dispatching the Release workflow publishes main's newest green commit, and its bump pull request moves main to the
+next version. Do it without asking once the version is ready and has proven its value:
+[RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes. The workflow runs the released
+release-plan that `ci/tools.txt` pins (`scripts/pinned-binary.sh`), never the one in the tree.
 
-Here the release run makes the tag's commit: a child of the release commit that changes only `binary.json` (the
-version and the three SHA-256s), made with the git data API by `scripts/pin-binary.sh`, and the `release` job
-creates `v<version>` on it right before `gh release create --verify-tag`, so no tag exists without its files. Users pin the tag's commit, and Dependabot's update runs that release. Nothing
-is pushed to `main`, no ruleset has a bypass, no tag ever moves. A rerun reuses an existing tag only if its commit's tree is the release commit's with only `binary.json` replaced. `main`'s own `binary.json` stays on the previous release until a normal pull request, "Pin release
-X in the action", copies the tag's: until then `main` warns that it runs the older binary.
+Here the release run makes the tag's commit: a child of the released commit C that changes only `binary.json` (the
+version and the three SHA-256s), made with the git data API by `scripts/pin-binary.sh`, and the `release` job tags
+it `v<version>` (annotated `release: run <run id>`) right before `gh release create --verify-tag`, so no tag exists
+without its files. Users pin the tag's commit, and Dependabot's update runs that release. Nothing is pushed to
+`main`, no ruleset has a bypass, no tag ever moves. A rerun reuses an existing tag only if the commit it is on has the
+tree of C with only `binary.json` replaced. `main`'s own `binary.json` stays on a released version: the bump pull
+request copies the tag's. So `main`'s `Cargo.toml` carries the next version while `binary.json` and the README's pins
+name a released one, and the action at `main` warns that it runs that released binary, not its own version.
 
 ## Main is red
 

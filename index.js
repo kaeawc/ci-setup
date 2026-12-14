@@ -44,13 +44,16 @@ async function install() {
   return join(dir, "ci-setup");
 }
 
-/** On `main` between a release's merge and the pull request that pins its binary, this commit still runs the one before. */
+/**
+ * Only a release tag's commit runs its own version. `main` carries the next version, not yet released, and runs the
+ * released one that binary.json pins (until a release's bump pull request merges, the one before it).
+ */
 function warnBeforeThePin() {
   const manifest = join(__dirname, "Cargo.toml");
   const version = existsSync(manifest) && /^version = "(.+)"$/m.exec(readFileSync(manifest, "utf8"))?.[1];
   if (version && version !== pin.version) {
-    const instead = `pin the commit of the v${version} tag, whose binary.json names ${version}`;
-    console.log(`::warning title=ci-setup::this commit is ${version}, but still runs ${pin.version}: ${instead}`);
+    const instead = "pin the commit of a release's tag v<version> to run that release's own binary";
+    console.log(`::warning title=ci-setup::this commit is ${version}, but runs the released ${pin.version} that binary.json pins: ${instead}`);
   }
 }
 
