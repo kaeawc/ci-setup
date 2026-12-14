@@ -17,10 +17,13 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `src/gitdir.rs`: where `.git` really is, through symlinks and for a worktree. No archive may write there.
 - `src/prune.rs`: `ci-setup prune`: what cargo's JSON messages use, and the entries of a profile's `deps`, `build` and
   `.fingerprint` that it doesn't. Only a name of the shape `name-<16 hex>` (cargo up to 1.99), or a unit directory `build/<package>/<16 hex>` (1.100), is ever deleted: an unknown name is kept.
+- `src/tools.rs`: `--tool`: a sibling tool that `tools.json` pins, downloaded, checked against its SHA-256, unpacked by
+  the system's `tar` and moved in place under its name. A tool's failure is never only a warning.
 - `src/failure.rs`: the exit codes.
 - `src/say.rs`: all that is printed. It breaks the commands the runner would obey, so nothing prints past it.
 - `src/main.rs`: options, the runner's environment, the parts side by side, rustup after a miss, outputs.
-- `action.yml`, `index.js`, `binary.json`: the action, its launcher, and the release it pins.
+- `action.yml`, `index.js`, `binary.json`, `tools.json`: the action, its launcher, the release it pins, and the
+  sibling tools' versions and SHA-256s that this release names.
 - `tests/cli.rs`, `tests/fake/`: the built binary and the action against a fake GitHub on this machine. Needs git
   and node.
 - `scripts/pin-binary.sh`, `scripts/tag-release.sh`, `scripts/pin.js`: the release run's pinning commit, its tag and the checks on them.

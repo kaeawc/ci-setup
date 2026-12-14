@@ -7,7 +7,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
-use fake::{CACHE_TOKEN, Job, Network, Ran, TOKEN};
+use fake::{CACHE_TOKEN, Job, Network, Ran, TARGET, TOKEN};
+use ring::digest::{SHA256, digest};
+use serde_json::json;
 
 /// What `hashFiles()` gives for the repository's `rust-toolchain.toml`.
 const TOOLCHAIN_KEY: &str = "toolchain-Linux-X64-59fc0fdc20fe49ef0eb767dc8eefccf04f345fecf666401e0dd3b4784c0de17d";
@@ -606,6 +608,121 @@ fn leaves_lfs_files_as_pointers() {
     fs::write(job.home.join(".gitconfig"), config).expect("write");
     job.run(&["--skip", "toolchain", "--skip", "deps", "--sha", &sha]).expect(0, &["code: "]);
     assert_eq!(fs::read_to_string(job.workspace.join("big.bin")).expect("read"), "a pointer");
+}
+
+/// A sibling tool's release archive, as its release run makes it: a tar.gz with the binary alone, here a script
+/// that says its name and version.
+fn tool_archive(name: &str, version: &str) -> Vec<u8> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("tool-{name}-{version}-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let file = dir.join(name);
+    fs::write(&file, format!("#!/bin/sh\necho {name} {version}\n")).expect("write");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let out = Command::new("tar").args(["-czf", "-", "-C"]).arg(&dir).arg(name).output().expect("run tar");
+    assert!(out.status.success());
+    fs::remove_dir_all(&dir).expect("remove");
+    out.stdout
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    // ring shows a digest as `SHA256:59fc…`.
+    format!("{:?}", digest(&SHA256, bytes)).replace("SHA256:", "")
+}
+
+/// Publishes the tools' releases on the job's server, and writes a `tools.json` that pins them with the sums given,
+/// or with their own.
+fn tools(job: &Job, pins: &[(&str, &str, Option<&str>)]) -> String {
+    let mut listed = serde_json::Map::new();
+    for &(name, version, sum) in pins {
+        let archive = tool_archive(name, version);
+        let sum = sum.map_or_else(|| sha256(&archive), str::to_owned);
+        job.release(&format!("{name}/releases/download/v{version}/{name}-{TARGET}-v{version}.tar.gz"), archive);
+        listed.insert(name.to_owned(), json!({"version": version, "sha256": {TARGET: sum}}));
+    }
+    let file = job.dir.join("tools.json");
+    fs::write(&file, json!({"releases": job.releases(), "tools": listed}).to_string()).expect("write");
+    file.to_str().expect("UTF-8").to_owned()
+}
+
+/// Runs a tool that the run put on the `PATH` of later steps, by its name, as a later step would.
+fn later_step(job: &Job, name: &str) -> String {
+    let added = job.path_additions();
+    let out = Command::new("sh").args(["-c", name]).env("PATH", format!("{}:/usr/bin:/bin", added.trim())).output().expect("run sh");
+    assert!(out.status.success(), "{name} is not on the PATH {added:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+#[test]
+fn gets_the_sibling_tools() {
+    let job = Job::new("tools");
+    let pins = tools(&job, &[("repo-rules", "0.3.0", None), ("lock-rules", "0.5.1", None), ("one-unit", "0.2.0", None)]);
+    let skip = ["--skip", "toolchain", "--skip", "deps"];
+    let ran = job.run(&[&skip[..], &["--tools-file", &pins, "--tool", "repo-rules", "--tool", "lock-rules"]].concat());
+    ran.expect(0, &["code: ", "repo-rules: 0.3.0", "lock-rules: 0.5.1", "ready"]);
+    assert!(!ran.said.contains("one-unit"), "only what was asked: {}", ran.said);
+    assert_eq!(later_step(&job, "repo-rules"), "repo-rules 0.3.0\n");
+    assert_eq!(later_step(&job, "lock-rules"), "lock-rules 0.5.1\n");
+    let added = job.path_additions();
+    assert!(added.lines().count() == 1 && Path::new(added.trim()).starts_with(job.dir.join("temp")), "{added:?}");
+    let dir = Path::new(added.trim());
+    let mut left: Vec<_> = fs::read_dir(dir).expect("list").flatten().map(|e| e.file_name().into_string().expect("UTF-8")).collect();
+    left.sort();
+    assert_eq!(left, ["lock-rules", "repo-rules"], "a staging directory is left");
+
+    // Beside the caches, at the same time; and no tools, no line on the PATH.
+    fs::remove_file(job.dir.join("path")).expect("remove");
+    job.cache(TOOLCHAIN_KEY, toolchain(), Network::Good);
+    job.run(&["--skip", "deps", "--tools-file", &pins, "--tool", "one-unit"]).expect(0, &["toolchain: hit", "one-unit: 0.2.0", "ready"]);
+    assert_eq!(later_step(&job, "one-unit"), "one-unit 0.2.0\n");
+    fs::remove_file(job.dir.join("path")).expect("remove");
+    job.run(&["--skip", "deps", "--tools-file", &pins]).expect(0, &["ready"]);
+    assert_eq!(job.path_additions(), "");
+}
+
+#[test]
+fn a_tool_that_cant_be_had_fails_the_step_also_when_caches_only_warn() {
+    let job = Job::new("tools-fail");
+    let other = "0".repeat(64);
+    let pins = tools(&job, &[("repo-rules", "0.3.0", Some(&other)), ("lock-rules", "0.5.1", None)]);
+    let warn = ["--skip", "toolchain", "--skip", "deps", "--cache-failure", "warn", "--tools-file", &pins];
+    // The other tool and the code still arrive: a check that can't run doesn't look like one that passed.
+    let ran = job.run(&[&warn[..], &["--tool", "repo-rules", "--tool", "lock-rules"]].concat());
+    ran.expect(11, &["repo-rules: failed: ", &format!("not the pinned {other}"), "lock-rules: 0.5.1", "code: "]);
+    assert!(job.workspace.join("Cargo.lock").is_file());
+    assert_eq!(job.path_additions(), "", "a failed run adds nothing to the PATH");
+    let dir = job.dir.join("temp/ci-setup-tools");
+    assert!(!dir.join("repo-rules").exists(), "a tool whose sum is wrong is never under its name");
+
+    // Not released: the server says so, every time.
+    job.server.lock().expect("lock").files.retain(|path, _| !path.contains("lock-rules"));
+    job.run(&[&warn[..], &["--tool", "lock-rules"]].concat()).expect(11, &["lock-rules: failed: ", "the server answered 404"]);
+
+    // Not a tar.gz.
+    let pins = tools(&job, &[("one-unit", "0.2.0", Some(&sha256(b"not gzip")))]);
+    job.release(&format!("one-unit/releases/download/v0.2.0/one-unit-{TARGET}-v0.2.0.tar.gz"), b"not gzip".to_vec());
+    job.run(&["--skip", "toolchain", "--skip", "deps", "--tools-file", &pins, "--tool", "one-unit"]).expect(11, &["one-unit: failed: "]);
+    assert!(!dir.join("one-unit").exists());
+
+    // A failed tool comes after the parts that failed before it.
+    job.run(&["--sha", &"0".repeat(40), "--skip", "deps", "--tools-file", &pins, "--tool", "one-unit"]).expect(3, &["one-unit: failed: "]);
+}
+
+#[test]
+fn a_tool_it_has_no_pin_for_is_bad_usage() {
+    let job = Job::new("tools-usage");
+    let pins = tools(&job, &[("repo-rules", "0.3.0", None)]);
+    let run = |args: &[&str]| job.run(&[&["--skip", "toolchain", "--skip", "deps"][..], args].concat());
+    run(&["--tools-file", &pins, "--tool", "release-plan"]).expect(2, &["release-plan", "tools.json"]);
+    run(&["--tool", "repo-rules"]).expect(2, &["--tools-file"]);
+    run(&["--tools-file", "/nonexistent/tools.json", "--tool", "repo-rules"]).expect(2, &["/nonexistent/tools.json"]);
+    run(&["--tools-file", &pins, "--tool", "../repo-rules"]).expect(2, &["../repo-rules"]);
+    let elsewhere =
+        json!({"releases": job.releases(), "tools": {"repo-rules": {"version": "0.3.0", "sha256": {"sparc-sun-solaris": "0".repeat(64)}}}});
+    fs::write(&pins, elsewhere.to_string()).expect("write");
+    run(&["--tools-file", &pins, "--tool", "repo-rules"]).expect(2, &[&format!("no SHA-256 for {TARGET}")]);
+    fs::write(&pins, "{").expect("write");
+    run(&["--tools-file", &pins, "--tool", "repo-rules"]).expect(2, &["tools.json"]);
+    assert!(!job.workspace.exists() && !job.dir.join("temp").exists(), "bad usage touches nothing");
 }
 
 #[test]

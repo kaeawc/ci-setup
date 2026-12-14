@@ -9,6 +9,7 @@ mod place;
 mod plan;
 mod prune;
 mod say;
+mod tools;
 mod unpack;
 
 use std::env;
@@ -31,6 +32,7 @@ use failure::{Failure, Kind};
 use github::{Cache, Found, Repo};
 use place::Places;
 use plan::Lookup;
+use tools::Tool;
 use unpack::Stage;
 
 #[derive(Parser)]
@@ -42,7 +44,8 @@ use unpack::Stage;
                   Exit codes: 0 ready (a cache that missed is named), 2 bad usage, 3 git failed, 4 no \
                   rust-toolchain.toml or Cargo.lock at the commit, 5 GitHub's API, the cache service or a download failed, \
                   6 a damaged archive, 7 an archive that names a path outside its own, 8 rustup failed, 9 a disk \
-                  error, 10 `prune` found no usable cargo messages and deleted nothing. After several failures it is the code's, then the toolchain's, then the dependencies'. With \
+                  error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
+                  unpacked. After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With \
                   --cache-failure warn, 5, 6 and 7 are a warning and 0."
 )]
 struct Cli {
@@ -71,6 +74,12 @@ struct Cli {
     /// as after a miss.
     #[arg(long, value_name = "WHAT", default_value = "fail")]
     cache_failure: CacheFailure,
+    /// The pins of the sibling tools: the `tools.json` beside the action's `binary.json`.
+    #[arg(long, value_name = "FILE")]
+    tools_file: Option<PathBuf>,
+    /// A sibling tool that `--tools-file` pins, to put on the `PATH` of later steps. Repeatable.
+    #[arg(long, value_name = "NAME", requires = "tools_file")]
+    tool: Vec<String>,
     #[command(subcommand)]
     command: Option<Step>,
 }
@@ -136,6 +145,12 @@ struct Runner {
     cache_token: String,
 }
 
+/// The sibling tools to get, and where they go.
+struct Tools {
+    list: Vec<Tool>,
+    dir: PathBuf,
+}
+
 /// One cache to restore, before its key is known.
 struct Want<'a> {
     part: Part,
@@ -195,9 +210,15 @@ fn run(cli: &Cli, start: Instant) -> Result<(), Kind> {
         }
         let wants = [Part::Toolchain, Part::Deps].into_iter().filter(wanted).map(|part| Want::new(part, cli, &runner));
         let wants = wants.collect::<Result<Vec<_>, _>>()?;
-        Ok((runner, sha, wants))
+        let tools = match &cli.tools_file {
+            Some(pins) if !cli.tool.is_empty() => {
+                Tools { list: tools::plan(pins, &cli.tool).map_err(usage)?, dir: tools::dir(&var("RUNNER_TEMP")?) }
+            }
+            _ => Tools { list: Vec::new(), dir: PathBuf::new() },
+        };
+        Ok((runner, sha, wants, tools))
     };
-    let (runner, sha, wants) = prepare().map_err(|f: Failure| {
+    let (runner, sha, wants, tools) = prepare().map_err(|f: Failure| {
         say::log(&f.to_string());
         f.kind
     })?;
@@ -210,13 +231,20 @@ fn run(cli: &Cli, start: Instant) -> Result<(), Kind> {
         workspace: &runner.workspace,
         limits: Limits::from(start),
     };
-    ready(&runner, &code, &wants, cli.cache_failure, start)?;
+    ready(&runner, &code, &wants, &tools, cli.cache_failure, start)?;
     say::log(&format!("ready ({:.2} s)", start.elapsed().as_secs_f64()));
     Ok(())
 }
 
 /// Runs every part at the same time and to its end. The error is that of the first part that failed.
-fn ready(runner: &Runner, code: &Code<'_>, wants: &[Want<'_>], cache_failure: CacheFailure, start: Instant) -> Result<(), Kind> {
+fn ready(
+    runner: &Runner,
+    code: &Code<'_>,
+    wants: &[Want<'_>],
+    tools: &Tools,
+    cache_failure: CacheFailure,
+    start: Instant,
+) -> Result<(), Kind> {
     // The files the keys are made of come from the API, so the caches don't wait for the code.
     let agent = download::agent();
     let repo = Repo { agent: &agent, api: &runner.api, name: &runner.repo, sha: code.sha, token: runner.token.as_deref() };
@@ -239,6 +267,14 @@ fn ready(runner: &Runner, code: &Code<'_>, wants: &[Want<'_>], cache_failure: Ca
                     let why = restored.as_ref().err().map_or_default(ToString::to_string);
                     (want, lookup.ok(), report(want.part.name(), start, restored), why)
                 })
+            })
+            .collect();
+        let tool_jobs: Vec<_> = tools
+            .list
+            .iter()
+            .map(|tool| {
+                let agent = &agent;
+                s.spawn(move || report(&tool.name, start, tools::install(agent, tool, &tools.dir).map(|note| ((), note))))
             })
             .collect();
 
@@ -265,7 +301,12 @@ fn ready(runner: &Runner, code: &Code<'_>, wants: &[Want<'_>], cache_failure: Ca
                 result = result.and(report("outputs", start, Err(f)));
             }
         }
-        result
+        // A tool's failure is never only a warning.
+        let got = tool_jobs.into_iter().map(join).fold(Ok(()), Result::and);
+        if got.is_ok() && !tools.list.is_empty() {
+            result = result.and(report("tools", start, add_to_path(&tools.dir)));
+        }
+        result.and(got)
     })
 }
 
@@ -380,6 +421,16 @@ fn install(runner: &Runner) -> Result<((), String), Failure> {
     rustup.env_remove("ACTIONS_RUNTIME_TOKEN").env_remove("GITHUB_TOKEN");
     code::finish("rustup", rustup.output(), &args).map_err(|why| Failure::new(Kind::Rustup, why))?;
     Ok(((), "installed by rustup".to_owned()))
+}
+
+/// Lets later steps run the tools by name.
+fn add_to_path(dir: &std::path::Path) -> Result<((), String), Failure> {
+    let note = format!("on the PATH of later steps: {}", dir.display());
+    let Ok(file) = var("GITHUB_PATH") else { return Ok(((), note)) };
+    let line = format!("{}\n", dir.display());
+    let written = OpenOptions::new().append(true).create(true).open(&file).and_then(|mut f| f.write_all(line.as_bytes()));
+    written.map_err(|e| Failure::new(Kind::Disk, format!("{file}: {e}")))?;
+    Ok(((), note))
 }
 
 /// Gives later steps what `actions/cache/save` needs to fill a miss. Without a lookup there is no key.
