@@ -813,7 +813,7 @@ fn the_action_runs_nothing_else() {
 fn the_action_says_when_it_is_older_than_its_release() {
     let job = Job::new("before");
     let skip = [("skip", "toolchain deps")];
-    let says = "::warning title=ci-setup::this commit is 9.9.9, but still runs 9.9.8: pin the commit of the v9.9.9 tag, whose binary.json names 9.9.9";
+    let says = "::warning title=ci-setup::this commit is 9.9.9, but runs the released 9.9.8 that binary.json pins: pin the commit of a release's tag v<version> to run that release's own binary";
     job.action_of("9.9.9", "9.9.8", None, &skip).expect(0, &[says, "ready"]);
     let same = job.action(None, &skip);
     same.expect(0, &["ready"]);
@@ -1217,7 +1217,7 @@ fn pin(args: &[&str]) -> (bool, String, String) {
 fn pin_usage_names_every_command() {
     let (ok, _, usage) = pin(&["nope", "1.2.3"]);
     assert!(!ok);
-    for command in ["render", "check", "tag", "same", "reuse"] {
+    for command in ["render", "tag", "peel", "reuse"] {
         assert!(usage.contains(command), "{usage}");
     }
 }
@@ -1235,33 +1235,18 @@ fn a_release_tag_needs_a_binary_json_that_pins_the_built_archives() {
     fs::write(&old, r#"{"releases": "https://example.invalid", "version": "1.2.2", "sha256": {}}"#).expect("write");
     let (dist, old) = (dist.to_str().expect("utf8"), old.to_str().expect("utf8"));
 
-    // The rendered file is the one a tag may name.
+    // The rendered file pins the version and the archives' checksums, and keeps the rest.
     let (ok, rendered, err) = pin(&["render", "1.2.3", dist, old]);
     assert!(ok, "{err}");
-    let file = dir.join("binary.json");
-    fs::write(&file, &rendered).expect("write");
-    let (here, file) = (dir.to_str().expect("utf8"), file.to_str().expect("utf8"));
-    assert!(pin(&["check", "1.2.3", here, dist]).0);
-
-    // Not the commit before the pin: the old version, no checksum, or another build's.
-    assert!(pin(&["check", "1.2.4", here, dist]).2.contains("pins 1.2.3, not 1.2.4"));
-    fs::write(file, rendered.replace(&"0".repeat(64), &"f".repeat(64))).expect("write");
-    assert!(pin(&["check", "1.2.3", here, dist]).2.contains("x86_64-unknown-linux-musl is not the built archive's"));
-    fs::write(file, r#"{"version": "1.2.3", "sha256": {"x86_64-unknown-linux-musl": ""}}"#).expect("write");
-    assert!(pin(&["check", "1.2.3", here, dist]).2.contains("no SHA-256 for x86_64-unknown-linux-musl"));
+    let pinned: serde_json::Value = serde_json::from_str(&rendered).expect("json");
+    assert_eq!(pinned["version"], "1.2.3");
+    assert_eq!(pinned["releases"], "https://example.invalid");
+    assert_eq!(pinned["sha256"]["x86_64-unknown-linux-musl"], "0".repeat(64));
+    assert_eq!(pinned["sha256"]["aarch64-apple-darwin"], "2".repeat(64));
     // And no render without all three archives of that version.
     assert!(pin(&["render", "1.2.4", dist, old]).2.contains("has no ci-setup-x86_64-unknown-linux-musl-v1.2.4"));
 
-    // A tag found by its API answer: absent, a commit, or something to refuse.
-    let refs = dir.join("refs.json");
-    let refs = refs.to_str().expect("utf8");
     let sha = "a".repeat(40);
-    fs::write(refs, r#"[{"ref": "refs/tags/v1.2.30", "object": {"type": "commit", "sha": "bbbb"}}]"#).expect("write");
-    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, String::new(), String::new()));
-    fs::write(refs, format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "commit", "sha": "{sha}"}}}}]"#)).expect("write");
-    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, sha.clone(), String::new()));
-    fs::write(refs, format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "tag", "sha": "{sha}"}}}}]"#)).expect("write");
-    assert!(pin(&["tag", "1.2.3", refs]).2.contains("not a lightweight tag"));
 
     // A rerun reuses the tag only if it is the release commit's child whose tree is the release commit's with only
     // binary.json replaced. The trees are made by git itself, so the SHA computed here is git's.
@@ -1328,13 +1313,43 @@ fn a_release_tag_needs_a_binary_json_that_pins_the_built_archives() {
     }
     fs::write(tree_file, r#"{"truncated": true, "tree": []}"#).expect("write");
     assert!(pin(&["reuse", "1.2.3", dist, &release, commit, tree_file, old]).2.contains("tree is incomplete"));
+}
 
-    // The release job's tag: none yet, on the pinning commit, or on another one.
-    let refs_for = |commit: &str| format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "commit", "sha": "{commit}"}}}}]"#);
+#[test]
+fn a_tag_that_exists_is_found_and_peeled_to_its_commit() {
+    // A tag found by its API answer: none, a lightweight tag (releases before 0.3.3), an annotated one (the
+    // Release workflow's `release: run <id>`), or something to refuse.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pin-tag");
+    fs::create_dir_all(&dir).expect("create");
+    let sha = "a".repeat(40);
+    let refs = dir.join("refs.json");
+    let refs = refs.to_str().expect("utf8");
+    let object = "d".repeat(40);
+    let refs_to = |kind: &str, sha: &str| format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "{kind}", "sha": "{sha}"}}}}]"#);
+    fs::write(refs, r#"[{"ref": "refs/tags/v1.2.30", "object": {"type": "commit", "sha": "bbbb"}}]"#).expect("write");
+    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, String::new(), String::new()));
     fs::write(refs, "[]").expect("write");
-    assert!(pin(&["same", "1.2.3", refs, &sha]).0);
-    fs::write(refs, refs_for(&sha)).expect("write");
-    assert!(pin(&["same", "1.2.3", refs, &sha]).0);
-    fs::write(refs, refs_for(&release)).expect("write");
-    assert!(pin(&["same", "1.2.3", refs, &sha]).2.contains("not on this run's pinning commit"));
+    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, String::new(), String::new()));
+    fs::write(refs, refs_to("commit", &sha)).expect("write");
+    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, format!("commit {sha}"), String::new()));
+    fs::write(refs, refs_to("tag", &object)).expect("write");
+    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, format!("tag {object}"), String::new()));
+    for (kind, bad) in [("tree", sha.as_str()), ("commit", "bbbb")] {
+        fs::write(refs, refs_to(kind, bad)).expect("write");
+        let (ok, out, err) = pin(&["tag", "1.2.3", refs]);
+        assert!(!ok && out.is_empty() && err.contains("not on a commit or a tag object"), "{err}");
+    }
+
+    // An annotated tag's object, peeled to its commit: only v<version>'s, and only onto a commit.
+    let tag_file = dir.join("tag.json");
+    let tag_file = tag_file.to_str().expect("utf8");
+    let tag_object = |name: &str, kind: &str, on: &str| {
+        format!(r#"{{"sha": "{object}", "tag": "{name}", "message": "release: run 42\n", "object": {{"type": "{kind}", "sha": "{on}"}}}}"#)
+    };
+    fs::write(tag_file, tag_object("v1.2.3", "commit", &sha)).expect("write");
+    assert_eq!(pin(&["peel", "1.2.3", tag_file]), (true, sha.clone(), String::new()));
+    fs::write(tag_file, tag_object("v1.2.4", "commit", &sha)).expect("write");
+    assert!(pin(&["peel", "1.2.3", tag_file]).2.contains("is v1.2.4, not v1.2.3"));
+    fs::write(tag_file, tag_object("v1.2.3", "tag", &sha)).expect("write");
+    assert!(pin(&["peel", "1.2.3", tag_file]).2.contains("is on tag"));
 }

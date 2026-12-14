@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# The commit that a release's tag names: the release commit's child that changes only binary.json, with the version
-# and the SHA-256s of the built archives. Made with the git data API, so nothing is pushed to a branch. No tag is made
-# here: `tag-release.sh` creates it in the release job, right before the release, so no tag exists without its files.
-# Prints `sha=<commit>` to $GITHUB_OUTPUT.
+# The commit that a release's tag names: the release commit's (C's) child that changes only binary.json, with the
+# version and the SHA-256s of the built archives. Made with the git data API, so nothing is pushed to a branch. No tag
+# is made here: the Release workflow's `release` job runs this at C, checks that the commit is C's child, and tags it
+# (annotated `release: run <run id>`) right before the GitHub release, so no tag exists without its files.
+# Writes `sha=<commit>` to $GITHUB_OUTPUT.
 #
 #   scripts/pin-binary.sh <version> <release commit> <dist dir>
 #
 # Env: GITHUB_REPOSITORY, GH_TOKEN (contents: write), GITHUB_OUTPUT. If the tag exists already (an earlier attempt got
-# as far as the release), its commit is reused only if its tree is the release commit's with only binary.json replaced
-# by this one; any other commit under that tag is an error.
+# as far as the tag), the commit it is on (an annotated tag's object peeled; releases before 0.3.3 have lightweight
+# ones) is reused only if its tree is the release commit's with only binary.json replaced by this one; any other
+# commit under that tag is an error.
 set -euo pipefail
 
 version=$1
@@ -19,7 +21,15 @@ here=$(dirname "$0")
 work=$(mktemp -d)
 
 gh api "$api/git/matching-refs/tags/v$version" >"$work/refs.json"
-tagged=$(node "$here/pin.js" tag "$version" "$work/refs.json")
+ref=$(node "$here/pin.js" tag "$version" "$work/refs.json")
+case "$ref" in
+  "") tagged="" ;;
+  "tag "*)
+    gh api "$api/git/tags/${ref#tag }" >"$work/tag.json"
+    tagged=$(node "$here/pin.js" peel "$version" "$work/tag.json")
+    ;;
+  *) tagged=${ref#commit } ;;
+esac
 
 gh api "$api/git/commits/$release" --jq .tree.sha >"$work/tree"
 gh api "$api/git/trees/$(<"$work/tree")" >"$work/tree.json"

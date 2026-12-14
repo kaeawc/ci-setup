@@ -48,8 +48,8 @@ runs it.
 
 Pin the commit that a release's tag `v1.2.3` points to, with the tag as the comment, and Dependabot's update to the next
 release runs that release. The release workflow builds the binaries, then makes a commit that changes only `binary.json`
-(the version and the checksums) on top of the release's commit, and puts the tag on it, so a tag is never moved and its
-commit runs its own release. `main`'s `binary.json` follows in a normal pull request.
+(the version and the checksums) on top of the released commit, and puts the tag on it, so a tag is never moved and its
+commit runs its own release. `main`'s `binary.json` follows in the release's bump pull request.
 
 `v0.1.0` and `v0.2.0` are older than this: their tags are one commit too early and still run the release before.
 Pin `b4eaa89` for 0.1.0 and `1c8b2a2` for 0.2.0. From a commit that no tag names, Dependabot proposes the tip of `main`,
