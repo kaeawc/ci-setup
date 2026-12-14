@@ -17,16 +17,7 @@ use crate::plan::hex;
 /// Larger than any tool's archive.
 const MOST: u64 = 256 * 1024 * 1024;
 
-/// What the tools' releases call this machine: the action's own names. Linux gets the static musl builds.
-pub(crate) const TARGET: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    Some("aarch64-apple-darwin")
-} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-    Some("aarch64-unknown-linux-musl")
-} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-    Some("x86_64-unknown-linux-musl")
-} else {
-    None
-};
+pub(crate) use crate::target::TARGET;
 
 /// One tool to get, as the pins name it.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,8 +38,8 @@ pub(crate) fn plan(pins: &Path, names: &[String]) -> Result<Vec<Tool>, String> {
 
 fn parse(text: &str, names: &[String], target: &str) -> Result<Vec<Tool>, String> {
     let pins: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
-    let releases = pins["releases"].as_str().filter(|r| r.starts_with("https://") || r.starts_with("http://"));
-    let releases = releases.ok_or("no `releases` URL")?.trim_end_matches('/');
+    let releases = pins["releases"].as_str().filter(|r| safe(r));
+    let releases = releases.ok_or("no https `releases` URL")?.trim_end_matches('/');
     let mut tools = Vec::new();
     for name in names {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
@@ -72,6 +63,17 @@ fn parse(text: &str, names: &[String], target: &str) -> Result<Vec<Tool>, String
     Ok(tools)
 }
 
+/// Archives come over https. Plain http only to this machine itself, where nothing is on the way: that is how the
+/// tests' fake GitHub is reached, and nothing on a network can be.
+fn safe(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return url.starts_with("https://") };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let name =
+        host.strip_prefix('[').and_then(|h| h.split_once(']')).map_or_else(|| host.split(':').next().unwrap_or_default(), |(h, _)| h);
+    matches!(name, "127.0.0.1" | "::1" | "localhost")
+}
+
 /// Downloads a tool, checks it, and puts it in `dir` under its name. Says its version and size.
 pub(crate) fn install(agent: &Agent, tool: &Tool, dir: &Path) -> Result<String, Failure> {
     let archive =
@@ -83,7 +85,8 @@ pub(crate) fn install(agent: &Agent, tool: &Tool, dir: &Path) -> Result<String, 
             format!("{} {} has SHA-256 {actual}, not the pinned {}", tool.name, tool.version, tool.sha256),
         ));
     }
-    let disk = |e: std::io::Error| Failure::new(Kind::Disk, format!("{}: {e}", dir.display()));
+    // A tool that can't be put in place is a tool's failure, not the machine's: the step must not look like another's.
+    let disk = |e: std::io::Error| Failure::new(Kind::Tool, format!("{}: {e}", dir.display()));
     fs::create_dir_all(dir).map_err(disk)?;
     let stage = dir.join(format!(".{}-{}", tool.name, std::process::id()));
     let _ = fs::remove_dir_all(&stage);
@@ -173,6 +176,12 @@ mod tests {
         assert!(parse(&pin("1.0.0", SUM), &t, "y").is_err());
         assert!(parse(&pin("1.0.0", SUM), &names(&["T"]), "x").is_err());
         assert!(parse(&pin("1.0.0", SUM).replace("https://x", "file:///x"), &t, "x").is_err());
+        for url in ["http://x", "http://127.0.0.1.x/", "http://localhost@x/", "http://x/@localhost", "ftp://127.0.0.1", "https:/x"] {
+            assert!(parse(&pin("1.0.0", SUM).replace("https://x", url), &t, "x").is_err(), "{url}");
+        }
+        for url in ["https://x", "http://127.0.0.1:8080/releases", "http://localhost/r", "http://[::1]:1/r", "http://u@localhost:2"] {
+            assert!(parse(&pin("1.0.0", SUM).replace("https://x", url), &t, "x").is_ok(), "{url}");
+        }
     }
 
     /// The pins this commit ships: every tool for every machine the action runs on.

@@ -632,12 +632,13 @@ fn sha256(bytes: &[u8]) -> String {
 /// Publishes the tools' releases on the job's server, and writes a `tools.json` that pins them with the sums given,
 /// or with their own.
 fn tools(job: &Job, pins: &[(&str, &str, Option<&str>)]) -> String {
+    let target = TARGET.expect("a build for this machine");
     let mut listed = serde_json::Map::new();
     for &(name, version, sum) in pins {
         let archive = tool_archive(name, version);
         let sum = sum.map_or_else(|| sha256(&archive), str::to_owned);
-        job.release(&format!("{name}/releases/download/v{version}/{name}-{TARGET}-v{version}.tar.gz"), archive);
-        listed.insert(name.to_owned(), json!({"version": version, "sha256": {TARGET: sum}}));
+        job.release(&format!("{name}/releases/download/v{version}/{name}-{target}-v{version}.tar.gz"), archive);
+        listed.insert(name.to_owned(), json!({"version": version, "sha256": {target: sum}}));
     }
     let file = job.dir.join("tools.json");
     fs::write(&file, json!({"releases": job.releases(), "tools": listed}).to_string()).expect("write");
@@ -654,6 +655,9 @@ fn later_step(job: &Job, name: &str) -> String {
 
 #[test]
 fn gets_the_sibling_tools() {
+    if TARGET.is_none() {
+        return;
+    }
     let job = Job::new("tools");
     let pins = tools(&job, &[("repo-rules", "0.3.0", None), ("lock-rules", "0.5.1", None), ("one-unit", "0.2.0", None)]);
     let skip = ["--skip", "toolchain", "--skip", "deps"];
@@ -681,6 +685,7 @@ fn gets_the_sibling_tools() {
 
 #[test]
 fn a_tool_that_cant_be_had_fails_the_step_also_when_caches_only_warn() {
+    let Some(target) = TARGET else { return };
     let job = Job::new("tools-fail");
     let other = "0".repeat(64);
     let pins = tools(&job, &[("repo-rules", "0.3.0", Some(&other)), ("lock-rules", "0.5.1", None)]);
@@ -699,7 +704,7 @@ fn a_tool_that_cant_be_had_fails_the_step_also_when_caches_only_warn() {
 
     // Not a tar.gz.
     let pins = tools(&job, &[("one-unit", "0.2.0", Some(&sha256(b"not gzip")))]);
-    job.release(&format!("one-unit/releases/download/v0.2.0/one-unit-{TARGET}-v0.2.0.tar.gz"), b"not gzip".to_vec());
+    job.release(&format!("one-unit/releases/download/v0.2.0/one-unit-{target}-v0.2.0.tar.gz"), b"not gzip".to_vec());
     job.run(&["--skip", "toolchain", "--skip", "deps", "--tools-file", &pins, "--tool", "one-unit"]).expect(11, &["one-unit: failed: "]);
     assert!(!dir.join("one-unit").exists());
 
@@ -709,6 +714,7 @@ fn a_tool_that_cant_be_had_fails_the_step_also_when_caches_only_warn() {
 
 #[test]
 fn a_tool_it_has_no_pin_for_is_bad_usage() {
+    let Some(target) = TARGET else { return };
     let job = Job::new("tools-usage");
     let pins = tools(&job, &[("repo-rules", "0.3.0", None)]);
     let run = |args: &[&str]| job.run(&[&["--skip", "toolchain", "--skip", "deps"][..], args].concat());
@@ -719,10 +725,53 @@ fn a_tool_it_has_no_pin_for_is_bad_usage() {
     let elsewhere =
         json!({"releases": job.releases(), "tools": {"repo-rules": {"version": "0.3.0", "sha256": {"sparc-sun-solaris": "0".repeat(64)}}}});
     fs::write(&pins, elsewhere.to_string()).expect("write");
-    run(&["--tools-file", &pins, "--tool", "repo-rules"]).expect(2, &[&format!("no SHA-256 for {TARGET}")]);
+    run(&["--tools-file", &pins, "--tool", "repo-rules"]).expect(2, &[&format!("no SHA-256 for {target}")]);
     fs::write(&pins, "{").expect("write");
     run(&["--tools-file", &pins, "--tool", "repo-rules"]).expect(2, &["tools.json"]);
     assert!(!job.workspace.exists() && !job.dir.join("temp").exists(), "bad usage touches nothing");
+}
+
+/// A machine the tools have no build for is bad usage, not a failure of a tool.
+#[test]
+fn a_machine_without_a_build_is_bad_usage() {
+    if TARGET.is_some() {
+        return;
+    }
+    let job = Job::new("tools-no-build");
+    let file = job.dir.join("tools.json");
+    fs::write(&file, json!({"releases": job.releases(), "tools": {}}).to_string()).expect("write");
+    let args = ["--skip", "toolchain", "--skip", "deps", "--tools-file", file.to_str().expect("UTF-8"), "--tool", "repo-rules"];
+    job.run(&args).expect(2, &["no build for this machine"]);
+}
+
+#[test]
+fn releases_come_over_https_only() {
+    let Some(target) = TARGET else { return };
+    let job = Job::new("tools-https");
+    let pins = tools(&job, &[("repo-rules", "0.3.0", None)]);
+    let text = |releases: &str| {
+        json!({"releases": releases, "tools": {"repo-rules": {"version": "0.3.0", "sha256": {target: "0".repeat(64)}}}}).to_string()
+    };
+    let run = || job.run(&["--skip", "toolchain", "--skip", "deps", "--tools-file", &pins, "--tool", "repo-rules"]);
+    // Not even the host of a server we know: a name on the network is not this machine.
+    for releases in ["http://example.invalid/releases", "http://localhost.example.invalid", "ftp://example.invalid", "file:///releases"] {
+        fs::write(&pins, text(releases)).expect("write");
+        run().expect(2, &["tools.json", "`releases`"]);
+    }
+    assert!(!job.workspace.exists() && !job.dir.join("temp").exists(), "bad usage touches nothing");
+}
+
+#[test]
+fn a_disk_error_while_installing_a_tool_is_a_tool_error() {
+    let job = Job::new("tools-disk");
+    let pins = tools(&job, &[("repo-rules", "0.3.0", None)]);
+    let temp = job.dir.join("temp");
+    fs::create_dir_all(&temp).expect("mkdir");
+    // A file where the tools' directory goes.
+    fs::write(temp.join("ci-setup-tools"), "in the way").expect("write");
+    let args = ["--skip", "toolchain", "--skip", "deps", "--tools-file", &pins, "--tool", "repo-rules"];
+    job.run(&args).expect(11, &["repo-rules: failed: ", "ci-setup-tools"]);
+    assert_eq!(job.path_additions(), "", "a failed run adds nothing to the PATH");
 }
 
 #[test]
@@ -828,6 +877,20 @@ mod prune {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
         command.arg("prune").arg("--profile-dir").arg(profile).args(args).current_dir(dir);
         command.stdin(Stdio::null()).output().expect("run ci-setup")
+    }
+
+    #[test]
+    fn a_tool_is_not_a_step_of_prune() {
+        let root = target("tool").parent().and_then(Path::parent).expect("root").to_owned();
+        let profile = root.join("target/debug");
+        let before = left(&profile);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        command.args(["--tools-file", "tools.json", "--tool", "repo-rules", "prune", "--profile-dir"]).arg(&profile);
+        let out = command.current_dir(&root).stdin(Stdio::null()).output().expect("run ci-setup");
+        assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("--tool") && said.contains("prune"), "{said}");
+        assert_eq!(left(&profile), before, "nothing was deleted");
     }
 
     fn left(profile: &Path) -> Vec<String> {
