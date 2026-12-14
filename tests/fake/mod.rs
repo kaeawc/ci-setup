@@ -16,14 +16,10 @@ use std::time::Duration;
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 
-/// What the action calls this machine.
-pub(crate) const TARGET: &str = if cfg!(target_os = "macos") {
-    "aarch64-apple-darwin"
-} else if cfg!(target_arch = "aarch64") {
-    "aarch64-unknown-linux-musl"
-} else {
-    "x86_64-unknown-linux-musl"
-};
+// What the action calls this machine: the binary's own table, so that a machine it has no build for is not guessed.
+#[path = "../../src/target.rs"]
+mod target;
+pub(crate) use target::TARGET;
 
 pub(crate) const TOOLCHAIN_FILE: &str = "[toolchain]\nchannel = \"1.99.1\"\n";
 pub(crate) const TOKEN: &str = "ghs_code-token";
@@ -193,7 +189,7 @@ impl Job {
 
     /// The same at a commit whose `Cargo.toml` says `source` and whose `binary.json` pins `version`.
     pub(crate) fn action_of(&self, source: &str, version: &str, sha256: Option<&str>, inputs: &[(&str, &str)]) -> Ran {
-        let target = TARGET;
+        let target = TARGET.expect("a build for this machine");
         let (action, temp) = (self.dir.join("action"), self.dir.join("temp"));
         fs::create_dir_all(&temp).and_then(|()| fs::create_dir_all(&action)).expect("mkdir");
         fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("index.js"), action.join("index.js")).expect("copy");

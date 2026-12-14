@@ -9,6 +9,7 @@ mod place;
 mod plan;
 mod prune;
 mod say;
+mod target;
 mod tools;
 mod unpack;
 
@@ -162,6 +163,10 @@ struct Want<'a> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
+        Some(Step::Prune(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with prune: it only deletes, and gets no tools");
+            Err(Kind::Usage)
+        }
         Some(Step::Prune(prune)) => prune_target(prune),
         None => run(&cli, Instant::now()),
     };
