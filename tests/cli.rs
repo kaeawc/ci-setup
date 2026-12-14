@@ -684,6 +684,50 @@ fn gets_the_sibling_tools() {
 }
 
 #[test]
+fn the_action_gets_the_tools_its_input_names() {
+    if TARGET.is_none() {
+        return;
+    }
+    let job = Job::new("action-tools");
+    tools(&job, &[("repo-rules", "0.3.0", None), ("lock-rules", "0.5.1", None), ("one-unit", "0.2.0", None)]);
+    let skip = ("skip", "toolchain deps");
+
+    // Spaces and lines both separate; only what was named, from the tools.json beside the action.
+    for names in ["repo-rules lock-rules", "repo-rules\nlock-rules\n", "  repo-rules \r\n lock-rules  "] {
+        let ran = job.action(None, &[skip, ("tools", names)]);
+        ran.expect(0, &["repo-rules: 0.3.0", "lock-rules: 0.5.1", "ready"]);
+        assert!(!ran.said.contains("one-unit"), "only what was asked: {}", ran.said);
+        let added = job.path_additions();
+        let dir = Path::new(added.lines().last().expect("a line"));
+        assert!(dir.join("repo-rules").is_file() && dir.join("lock-rules").is_file() && !dir.join("one-unit").exists(), "{added:?}");
+        fs::remove_file(job.dir.join("path")).expect("remove");
+    }
+
+    // Empty or blank: no tools, and the binary is run as before.
+    for names in ["", " \n "] {
+        let ran = job.action(None, &[skip, ("tools", names)]);
+        ran.expect(0, &["ready"]);
+        assert!(!ran.said.contains("repo-rules"), "{}", ran.said);
+        assert!(!job.path_additions().contains("ci-setup-tools"), "{}", job.path_additions());
+        fs::remove_file(job.dir.join("path")).expect("remove");
+    }
+
+    // The binary's own answers: a name tools.json doesn't pin is 2.
+    job.action(None, &[skip, ("tools", "repo-rules nope")]).expect(2, &["nope", "::error title=ci-setup::exit code 2"]);
+}
+
+#[test]
+fn a_tool_the_action_cant_get_fails_it_also_with_cache_failure_warn() {
+    if TARGET.is_none() {
+        return;
+    }
+    let job = Job::new("action-tools-fail");
+    tools(&job, &[("repo-rules", "0.3.1", Some(&"0".repeat(64)))]);
+    let inputs = [("skip", "toolchain deps"), ("cache-failure", "warn"), ("tools", "repo-rules")];
+    job.action(None, &inputs).expect(11, &["repo-rules: failed: ", "::error title=ci-setup::exit code 11"]);
+}
+
+#[test]
 fn a_tool_that_cant_be_had_fails_the_step_also_when_caches_only_warn() {
     let Some(target) = TARGET else { return };
     let job = Job::new("tools-fail");

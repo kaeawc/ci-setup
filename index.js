@@ -62,6 +62,10 @@ async function main() {
   const input = (name) => (process.env[`INPUT_${name.toUpperCase()}`] ?? "").trim();
   const args = OPTIONS.filter(input).map((name) => `--${name}=${input(name)}`);
   for (const part of input("skip").split(/[\s,]+/).filter(Boolean)) args.push(`--skip=${part}`);
+  // Sibling tools: the names go to the binary one by one, with the pins of this commit's tools.json. It rejects a name
+  // that file doesn't list (exit 2) before anything is touched.
+  const tools = input("tools").split(/\s+/).filter(Boolean);
+  if (tools.length) args.push("--tools-file", join(__dirname, "tools.json"), ...tools.flatMap((tool) => ["--tool", tool]));
   const env = { ...process.env, GITHUB_TOKEN: input("token") };
   delete env.INPUT_TOKEN;
   const run = spawnSync(await install(), args, { env, stdio: "inherit" });

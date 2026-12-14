@@ -67,6 +67,7 @@ gh api repos/tinkworks/ci-setup/commits/v1.2.3 --jq .sha
 | `sha` | the run's commit | A full commit id. Not a branch: it could move halfway. |
 | `fetch-depth` | `1` | Commits of history. |
 | `skip` | | `toolchain`, `deps` or both: leave them out. |
+| `tools` | | Sibling tools to get, names separated by spaces or newlines: [the sibling tools](#the-sibling-tools). |
 | `toolchain-prefix` | `toolchain-OS-ARCH-` | The key, up to the hash of `rust-toolchain.toml`, which is added. |
 | `toolchain-path` | `~/.rustup/toolchains/1.*` | |
 | `deps-prefix` | `deps-OS-ARCH-JOB-` | The key, up to the hashes that are added. Jobs of a matrix share the default. |
@@ -158,8 +159,22 @@ ci-setup --tools-file tools.json --tool repo-rules --tool lock-rules
 
 A tool that `tools.json` doesn't pin is bad usage (2), before anything is touched. One that can't be downloaded or
 checked fails with 11 after the other parts have finished, also with `cache-failure: warn`: a check that can't run must
-not look like one that passed. The action has no `tools` input yet: it comes once `binary.json` pins a release that
-knows `--tool`.
+not look like one that passed.
+
+The action's `tools` input names them, and passes `--tools-file` with the `tools.json` of the pinned commit:
+
+```yaml
+- uses: tinkworks/ci-setup@<commit> # the commit that the tag v1.2.3 points to
+  with:
+    tools: repo-rules lock-rules release-plan
+    skip: toolchain deps # a job that only needs the tools can leave out the rest
+- run: repo-rules --help
+```
+
+Empty means no tools, and nothing is downloaded. A repository has one pin for ci-setup and for every tool: a
+`tools.json` committed on `main` ships in the next release's tree, so the one Dependabot pull request that moves the
+ci-setup pin moves the binary and every tool together. A new version of a tool reaches a repository with the next
+ci-setup release, and a repository can't name another version of one tool.
 
 ## What happens when
 

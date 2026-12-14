@@ -194,6 +194,10 @@ impl Job {
         fs::create_dir_all(&temp).and_then(|()| fs::create_dir_all(&action)).expect("mkdir");
         fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("index.js"), action.join("index.js")).expect("copy");
         fs::write(action.join("Cargo.toml"), format!("[package]\nversion = \"{source}\"\n")).expect("write");
+        // The pins of the tools that the job published, if it did.
+        if self.dir.join("tools.json").is_file() {
+            fs::copy(self.dir.join("tools.json"), action.join("tools.json")).expect("copy");
+        }
         let binary = Path::new(env!("CARGO_BIN_EXE_ci-setup"));
         let mut tar = Command::new("tar");
         tar.args(["-czf", "-", "-C"]).arg(binary.parent().expect("a directory")).arg("ci-setup");

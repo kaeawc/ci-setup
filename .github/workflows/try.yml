@@ -51,7 +51,9 @@ jobs:
       - uses: ./action
         with:
           skip: deps
+          tools: repo-rules lock-rules
       - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA" && cargo --version
+      - run: command -v repo-rules lock-rules
 
   # Keys of this run only, so the caches are empty.
   empty:

@@ -11,6 +11,11 @@ inputs:
     default: "1"
   skip:
     description: Parts to leave out, `toolchain` and `deps`.
+  tools:
+    description: >-
+      Sibling tinkworks tools to download, checked against the SHA-256 that this release's tools.json pins, and put on
+      the PATH of later steps. Names separated by spaces or newlines, for example `repo-rules lock-rules release-plan`.
+      Empty means none.
   toolchain-prefix:
     description: The toolchain's cache key without the hash at its end. Empty means toolchain-OS-ARCH-.
   toolchain-path:
