@@ -1,0 +1,45 @@
+{
+  "releases": "https://github.com/tinkworks",
+  "tools": {
+    "ci-verdict": {
+      "version": "0.4.1",
+      "sha256": {
+        "x86_64-unknown-linux-musl": "a40bd43a0ee112396d917fe81edbfa757ef852971cfaf1dd52e442f3dfc5eb1e",
+        "aarch64-unknown-linux-musl": "d807b9781b4b8f506efe915413c2b0374fe6de9dd95ca12cdba33f43a5545695",
+        "aarch64-apple-darwin": "e03691630205bc9eba4334593b3f0f209bfd3811bbcfc5e17de7ee53c1623900"
+      }
+    },
+    "lock-rules": {
+      "version": "0.5.1",
+      "sha256": {
+        "x86_64-unknown-linux-musl": "ca8f4272f9975f0fc5211da7e0541620d40ee366d385a8897f75157799539d74",
+        "aarch64-unknown-linux-musl": "02bdd08b080c418cbdc776cd61eb141f16e7ea683b76dc2ee1a729a0a0bad98d",
+        "aarch64-apple-darwin": "6bfb6207e0c4409ed726e743e5d9d20b95bb915e1006b3b90fb1d774e39000f1"
+      }
+    },
+    "one-unit": {
+      "version": "0.2.0",
+      "sha256": {
+        "x86_64-unknown-linux-musl": "698b2e3704491ddc87b9c5c1cef091bd36b85ef1f51199a83853b6b2735e35bf",
+        "aarch64-unknown-linux-musl": "1e69d81c418c90a48c09158bfbe76b3c379c646b7f87531fbf99d1dd0bbe46ec",
+        "aarch64-apple-darwin": "1f13fe70537d6ef61a739347beb174094bae4c83a088a138c24eddeb79dd158c"
+      }
+    },
+    "release-plan": {
+      "version": "0.3.0",
+      "sha256": {
+        "x86_64-unknown-linux-musl": "9be3d4a18256ed3ecc0104519587e268ec2cbe8d86de0bd3e4facb558eff0399",
+        "aarch64-unknown-linux-musl": "a8926c6f77576b4ac1ec2b73860c5e084fa7e79031bc8c7f329b695faf0054d3",
+        "aarch64-apple-darwin": "37fb14c563af683da4584efa429bf636602f13f6d1a5de4d13a60b52a0ad794d"
+      }
+    },
+    "repo-rules": {
+      "version": "0.3.0",
+      "sha256": {
+        "x86_64-unknown-linux-musl": "135c6b4ac2f2259aa7c38ecf63c64f6c6be1165672cdca8b7705a201e1c8cb68",
+        "aarch64-unknown-linux-musl": "b5799a512dfdaacb8b32b5d034ab665529fcf1cd0d04f29deaeae0394f7ffd5c",
+        "aarch64-apple-darwin": "1267e02e357532a09d7ca46c65b28d972ad8b78d56a5c42fd00df6cd7ec0744c"
+      }
+    }
+  }
+}

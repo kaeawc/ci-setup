@@ -17,7 +17,7 @@ use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 
 /// What the action calls this machine.
-const TARGET: &str = if cfg!(target_os = "macos") {
+pub(crate) const TARGET: &str = if cfg!(target_os = "macos") {
     "aarch64-apple-darwin"
 } else if cfg!(target_arch = "aarch64") {
     "aarch64-unknown-linux-musl"
@@ -47,8 +47,8 @@ pub(crate) struct Entry {
 
 #[derive(Default)]
 pub(crate) struct Server {
-    /// The release's archives.
-    files: BTreeMap<String, Vec<u8>>,
+    /// The releases' archives.
+    pub(crate) files: BTreeMap<String, Vec<u8>>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) service_down: bool,
     /// What the API answers instead of a file or the list of files, if anything: a status, a header and a body.
@@ -169,6 +169,16 @@ impl Job {
         self.server.lock().expect("lock").entries.push(Entry { key: key.to_owned(), archive, network });
     }
 
+    /// Puts a file where `{url}/releases` and then `path` lead, as a release's download does.
+    pub(crate) fn release(&self, path: &str, file: Vec<u8>) {
+        self.server.lock().expect("lock").files.insert(format!("/releases/{path}"), file);
+    }
+
+    /// Where the releases of `release` are.
+    pub(crate) fn releases(&self) -> String {
+        format!("{}/releases", self.url)
+    }
+
     pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut command = self.on_runner(env!("CARGO_BIN_EXE_ci-setup"));
         command.args(args).env("GITHUB_TOKEN", TOKEN);
@@ -226,6 +236,7 @@ impl Job {
             .env("GITHUB_PATH", self.dir.join("path"))
             .env("RUNNER_OS", "Linux")
             .env("RUNNER_ARCH", "X64")
+            .env("RUNNER_TEMP", self.dir.join("temp"))
             .env("ACTIONS_RESULTS_URL", format!("{}/", self.url))
             .env("ACTIONS_RUNTIME_TOKEN", CACHE_TOKEN);
         command
@@ -302,9 +313,9 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
         let length = reply.len();
         (status, None, reply, length)
     } else if path.starts_with("/releases/") {
-        let binary = server.files[path].clone();
-        let length = binary.len();
-        (200, None, binary, length)
+        let (status, file) = server.files.get(path).map_or((404, Vec::new()), |file| (200, file.clone()));
+        let length = file.len();
+        (status, None, file, length)
     } else if path.starts_with("/twirp/") {
         assert_eq!(path, "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL");
         assert_eq!(bearer, format!("Bearer {CACHE_TOKEN}"));

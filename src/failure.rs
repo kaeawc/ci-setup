@@ -23,6 +23,9 @@ pub(crate) enum Kind {
     Disk = 9,
     /// `prune` got no cargo messages it can use, or none that fit the directory: it deleted nothing.
     Prune = 10,
+    /// A sibling tool could not be downloaded, its SHA-256 is not the pinned one, or `tar` could not unpack it.
+    /// Never a warning: a check that can't run must not look like one that passed.
+    Tool = 11,
 }
 
 impl Kind {

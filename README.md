@@ -145,6 +145,22 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   `target` was 220 MB, then 393 MB, then 275 MB, of which `incremental`, which `prune` leaves, is 90 MB. The next build
   compiled nothing.
 
+## The sibling tools
+
+`tools.json`, beside `binary.json`, pins one version of each of the other tinkworks tools (repo-rules, lock-rules,
+release-plan, one-unit, ci-verdict) with the SHA-256 of each archive, so a repository that pins ci-setup pins them too.
+The binary gets those it is asked for at the same time as the code and the caches, checks each archive's SHA-256 before
+unpacking it with the system's `tar`, and puts them in one directory on the `PATH` of the later steps:
+
+```bash
+ci-setup --tools-file tools.json --tool repo-rules --tool lock-rules
+```
+
+A tool that `tools.json` doesn't pin is bad usage (2), before anything is touched. One that can't be downloaded or
+checked fails with 11 after the other parts have finished, also with `cache-failure: warn`: a check that can't run must
+not look like one that passed. The action has no `tools` input yet: it comes once `binary.json` pins a release that
+knows `--tool`.
+
 ## What happens when
 
 - **No cache for the toolchain:** a miss, named in the log. `rustup toolchain install` runs as soon as the code is there.
@@ -186,9 +202,10 @@ arguments, so a later step that pushes needs its own.
 | 8 | The toolchain was not in the cache, and rustup could not install it |
 | 9 | A disk error |
 | 10 | `prune` found no cargo messages it can use, or none that fit the directory, and deleted nothing |
+| 11 | A sibling tool could not be downloaded, its SHA-256 is not the pinned one, or `tar` could not unpack it |
 
-After several failures it is the code's, then the toolchain's, then the dependencies'. With `cache-failure: warn`, 5, 6
-and 7 are a warning and 0. The binary on its own fails unless it gets `--cache-failure warn`.
+After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With
+`cache-failure: warn`, 5, 6 and 7 are a warning and 0; 11 never is. The binary on its own fails unless it gets `--cache-failure warn`.
 
 ## Limits
 
