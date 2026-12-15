@@ -408,10 +408,16 @@ impl World for Real {
     }
 }
 
+/// A code that fits an exit status as it is; anything out of range (Windows allows more than 255) is 1, never masked
+/// into a smaller number: 256 must not become 0.
+fn exit_code(code: i32) -> u8 {
+    u8::try_from(code).unwrap_or(1)
+}
+
 /// The step's exit code, or a shell's 128 + the signal that ended it.
 fn exit_status(status: std::process::ExitStatus) -> u8 {
     if let Some(code) = status.code() {
-        return u8::try_from(code & 0xff).unwrap_or(1);
+        return exit_code(code);
     }
     #[cfg(unix)]
     {
@@ -809,6 +815,16 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn an_exit_code_is_kept_or_is_1_never_masked() {
+        for code in [0, 1, 42, 101, 255] {
+            assert_eq!(exit_code(code), u8::try_from(code).expect("fits"));
+        }
+        for code in [256, 512, 0x1_0000, -1, i32::MAX, i32::MIN] {
+            assert_eq!(exit_code(code), 1, "{code}");
+        }
+    }
+
     /// The loop and the matcher against a model: random runs, random logs, cut at random places.
     mod model {
         use super::*;
@@ -864,6 +880,21 @@ mod tests {
             Some(Signature::Doc),
             Some(Signature::Lock),
         ];
+
+        #[test]
+        fn a_failed_retry_exits_with_its_own_status() {
+            for (first, second) in [(101, 2), (1, 137), (101, 255), (2, 1)] {
+                let mut fake = Fake {
+                    statuses: vec![first, second],
+                    signatures: vec![Some(Signature::Incremental), None],
+                    fixes_work: true,
+                    runs: 0,
+                    fixes: 0,
+                };
+                assert_eq!(recover(&mut fake), second, "{first} then {second}");
+                assert_eq!(fake.runs, 2);
+            }
+        }
 
         #[test]
         fn the_loop() {

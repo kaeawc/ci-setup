@@ -1479,6 +1479,13 @@ echo "cargo $*" >>"$CALLS"
 [[ "$*" != *"-p demo_core" ]]
 "#;
 
+    /// The scratch directory goes with the bench, on a panic too.
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.dir));
+        }
+    }
+
     impl Bench {
         fn new(name: &str) -> Self {
             let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("recover-{name}-{}", std::process::id()));
@@ -1671,6 +1678,88 @@ echo "cargo $*" >>"$CALLS"
         assert_eq!(out.status.code(), Some(101));
         assert!(bench.dir.join("real/debug/incremental").is_dir(), "removed through the link");
         assert_eq!(bench.calls(), "step\n");
+    }
+
+    const INCREMENTAL: &str = "thread 'rustc' panicked at compiler/rustc_incremental/x";
+
+    #[test]
+    fn a_relative_target_dir_is_relative_to_the_working_directory() {
+        let bench = Bench::new("relative");
+        fs::create_dir_all(bench.dir.join("work")).expect("mkdir");
+        fs::create_dir_all(bench.dir.join("t2/debug/incremental")).expect("mkdir");
+        let mut command = bench.command(Some(INCREMENTAL), false, Path::new("../t2"), &[]);
+        let out = command.current_dir(bench.dir.join("work")).output().expect("run");
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert!(!bench.dir.join("t2/debug/incremental").exists(), "../t2 is the target dir");
+        assert!(bench.target.join("debug/incremental").is_dir(), "the other target is untouched");
+    }
+
+    #[test]
+    fn without_a_target_dir_it_is_target_at_the_git_root() {
+        let bench = Bench::new("git-root");
+        let repo = bench.dir.join("repo");
+        fs::create_dir_all(repo.join("sub")).expect("mkdir");
+        fs::create_dir_all(repo.join("target/debug/incremental")).expect("mkdir");
+        let git = Command::new("git").args(["init", "-q"]).arg(&repo).status().expect("git");
+        assert!(git.success());
+        let mut command = bench.command(Some(INCREMENTAL), false, &bench.target, &[]);
+        let out = command.env_remove("CARGO_TARGET_DIR").current_dir(repo.join("sub")).output().expect("run");
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert!(!repo.join("target/debug/incremental").exists(), "target at the repository's root");
+        assert!(bench.target.join("debug/incremental").is_dir(), "the other target is untouched");
+    }
+
+    fn script(path: &Path, text: &str) {
+        fs::write(path, text).expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[test]
+    fn a_failed_retry_exits_with_its_own_status() {
+        let bench = Bench::new("retry-fails");
+        let step = bench.dir.join("step-twice");
+        let body = format!(
+            "#!/bin/sh\nif [ -e '{0}/ran' ]; then exit 7; fi\n: >'{0}/ran'\necho '{INCREMENTAL}' >&2\nexit 101\n",
+            bench.dir.display()
+        );
+        script(&step, &body);
+        let out = Command::new(env!("CARGO_BIN_EXE_ci-setup"))
+            .arg("recover")
+            .arg(&step)
+            .env("CARGO_TARGET_DIR", &bench.target)
+            .output()
+            .expect("run");
+        assert_eq!(out.status.code(), Some(7), "the retry's status, not the first run's: {}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("retrying once"), "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn a_step_killed_by_a_signal_exits_128_plus_it() {
+        let bench = Bench::new("signal");
+        let step = bench.dir.join("killed");
+        script(&step, "#!/bin/sh\nkill -TERM $$\n");
+        let out = Command::new(env!("CARGO_BIN_EXE_ci-setup")).arg("recover").arg(&step).output().expect("run");
+        assert_eq!(out.status.code(), Some(143), "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn a_removal_that_fails_is_said_and_not_retried() {
+        let bench = Bench::new("remove-fails");
+        let debug = bench.target.join("debug");
+        // The only incremental dir left is the one that can't go.
+        fs::remove_dir_all(bench.target.join("x86_64-unknown-linux-gnu")).expect("rm");
+        fs::set_permissions(&debug, fs::Permissions::from_mode(0o555)).expect("chmod");
+        // Not enforced for root: nothing to test then.
+        let enforced = fs::File::create(debug.join("probe")).is_err();
+        let out = bench.step(Some(INCREMENTAL), true, &[]);
+        fs::set_permissions(&debug, fs::Permissions::from_mode(0o755)).expect("chmod");
+        if !enforced {
+            return;
+        }
+        assert_eq!(out.status.code(), Some(101), "the step's own status: {}", text(&out.stderr));
+        assert_eq!(bench.calls(), "step\n", "no retry when nothing was removed");
+        assert!(text(&out.stderr).contains("could not remove"), "{}", text(&out.stderr));
+        assert!(debug.join("incremental").is_dir());
     }
 
     #[test]
