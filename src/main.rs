@@ -162,6 +162,10 @@ enum WorkspaceCacheCommand {
 struct Host {
     #[command(subcommand)]
     command: HostCommand,
+    /// The prefix of the mode's environment variables, such as `TOT_` for `TOT_LOW_DISK`: a
+    /// repository whose own copy was renamed for it keeps its names. [default: RB_]
+    #[arg(long, global = true, value_name = "PREFIX", default_value = "RB_")]
+    prefix: String,
 }
 
 #[derive(Subcommand)]
@@ -329,14 +333,17 @@ fn main() -> ExitCode {
             });
         }
         Some(Step::Host(step)) => {
-            return host::run(match &step.command {
-                HostCommand::Status => host::Action::Status,
-                HostCommand::Enabled => host::Action::Enabled,
-                HostCommand::Env => host::Action::Env,
-                HostCommand::CargoConfig => host::Action::CargoConfig,
-                HostCommand::Preflight { gb } => host::Action::Preflight(gb.clone()),
-                HostCommand::Prune => host::Action::Prune,
-            });
+            return host::run(
+                match &step.command {
+                    HostCommand::Status => host::Action::Status,
+                    HostCommand::Enabled => host::Action::Enabled,
+                    HostCommand::Env => host::Action::Env,
+                    HostCommand::CargoConfig => host::Action::CargoConfig,
+                    HostCommand::Preflight { gb } => host::Action::Preflight(gb.clone()),
+                    HostCommand::Prune => host::Action::Prune,
+                },
+                &step.prefix,
+            );
         }
         None => run(&cli, Instant::now()),
     };
@@ -422,7 +429,7 @@ fn caches_mode(prune: &Prune) -> Result<(), Kind> {
         }
     };
     let api = env::var("GITHUB_API_URL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "https://api.github.com".to_owned());
-    let token = env::var("GITHUB_TOKEN").ok().filter(|v| !v.is_empty());
+    let token = ["GH_TOKEN", "GITHUB_TOKEN"].iter().find_map(|name| env::var(name).ok().filter(|v| !v.is_empty()));
     let agent = download::agent();
     let client = ActionCaches { agent: &agent, api: &api, name: &repo, token: token.as_deref() };
     let entries = match client.list() {

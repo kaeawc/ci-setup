@@ -45,6 +45,41 @@ pub(crate) struct Settings {
     pub(crate) min_ram_gb: u64,
 }
 
+/// The environment variable names of the mode: rust-build's `RB_` prefix by default, or another
+/// repository's own (`TOT_`, `MEK_`, ...), so a copy in a repository whose low-disk script was
+/// renamed for it can drop that copy without renaming its interface.
+pub(crate) struct Names {
+    low_disk: String,
+    free_gb: String,
+    ram_gb: String,
+    min_free_gb: String,
+    free_kb: String,
+    mem_kb: String,
+    nproc: String,
+    cgroup_root: String,
+    cgroup_self: String,
+}
+
+impl Names {
+    /// The names under `prefix` (such as `TOT_`): ASCII letters, digits or underscores, not empty.
+    pub(crate) fn new(prefix: &str) -> Result<Self, Failure> {
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(Failure::new(Kind::Usage, format!("--prefix must be ASCII letters, digits or underscores, got: {prefix:?}")));
+        }
+        Ok(Self {
+            low_disk: format!("{prefix}LOW_DISK"),
+            free_gb: format!("{prefix}LOW_DISK_FREE_GB"),
+            ram_gb: format!("{prefix}LOW_DISK_RAM_GB"),
+            min_free_gb: format!("{prefix}MIN_FREE_GB"),
+            free_kb: format!("{prefix}LOW_DISK_FREE_KB"),
+            mem_kb: format!("{prefix}LOW_DISK_MEM_KB"),
+            nproc: format!("{prefix}LOW_DISK_NPROC"),
+            cgroup_root: format!("{prefix}LOW_DISK_CGROUP_ROOT"),
+            cgroup_self: format!("{prefix}LOW_DISK_CGROUP_SELF"),
+        })
+    }
+}
+
 /// KiB as GiB with one decimal, `printf %.1f` on `kb / 1048576` (round half to even on an exact
 /// tie, as `printf` does; the script's awk may differ from both only beyond exact binary values).
 fn gb(kb: u64) -> String {
@@ -63,12 +98,12 @@ fn gb_signed(kb: i128) -> String {
     format!("{sign}{}.{}", tenths / 10, tenths % 10)
 }
 
-/// The mode and why, as `low-disk.sh`'s `mode` printed it: a forced `RB_LOW_DISK` wins, else too
+/// The mode and why, as `low-disk.sh`'s `mode` printed it: a forced `<prefix>LOW_DISK` wins, else too
 /// little free disk, else too little RAM, else off. The thresholds are exclusive: exactly
-/// `min_free_gb` free is not under it.
-pub(crate) fn mode(facts: &Facts, settings: &Settings) -> (bool, String) {
+/// `min_free_gb` free is not under it. `low_disk` is the forced variable's name for the reason.
+pub(crate) fn mode(facts: &Facts, settings: &Settings, low_disk: &str) -> (bool, String) {
     if let Some(on) = settings.forced {
-        return (on, if on { "RB_LOW_DISK=1".to_owned() } else { "RB_LOW_DISK=0".to_owned() });
+        return (on, format!("{low_disk}={}", u8::from(on)));
     }
     if u128::from(facts.free_kb) < u128::from(settings.min_free_gb) * u128::from(GIB_KIB) {
         (true, format!("{} GB free, under {}", gb(facts.free_kb), settings.min_free_gb))
@@ -110,20 +145,16 @@ fn parse_env_number(name: &str, default: u64) -> Result<u64, Failure> {
     }
 }
 
-fn parse_settings() -> Result<Settings, Failure> {
-    let forced = match env_nonempty("RB_LOW_DISK").as_deref() {
+fn parse_settings(names: &Names) -> Result<Settings, Failure> {
+    let forced = match env_nonempty(&names.low_disk).as_deref() {
         None => None,
         Some("1") => Some(true),
         Some("0") => Some(false),
         Some(other) => {
-            return Err(Failure::new(Kind::Usage, format!("RB_LOW_DISK must be 0 or 1, got: {other}")));
+            return Err(Failure::new(Kind::Usage, format!("{} must be 0 or 1, got: {other}", names.low_disk)));
         }
     };
-    Ok(Settings {
-        forced,
-        min_free_gb: parse_env_number("RB_LOW_DISK_FREE_GB", 20)?,
-        min_ram_gb: parse_env_number("RB_LOW_DISK_RAM_GB", 8)?,
-    })
+    Ok(Settings { forced, min_free_gb: parse_env_number(&names.free_gb, 20)?, min_ram_gb: parse_env_number(&names.ram_gb, 8)? })
 }
 
 fn explicit_jobs() -> Result<Option<u64>, Failure> {
@@ -139,9 +170,9 @@ fn target_dir() -> PathBuf {
 
 /// KiB free on the filesystem holding `target` (its parent while it doesn't exist yet), from
 /// `df -Pk` as the script ran it, field 4 of the second line.
-fn probe_free_kb(target: &Path) -> Result<u64, Failure> {
-    if let Some(value) = env_nonempty("RB_LOW_DISK_FREE_KB") {
-        return parse_number("RB_LOW_DISK_FREE_KB", &value);
+fn probe_free_kb(target: &Path, names: &Names) -> Result<u64, Failure> {
+    if let Some(value) = env_nonempty(&names.free_kb) {
+        return parse_number(&names.free_kb, &value);
     }
     let dir = if target.is_dir() {
         target.to_path_buf()
@@ -196,9 +227,9 @@ pub(crate) fn cgroup_limit_kb(root: &Path, self_file: &Path) -> Option<u64> {
 
 /// KiB of RAM: the override, else `/proc/meminfo`'s `MemTotal` lowered by this process's cgroup
 /// limit when that is under it, else `sysctl -n hw.memsize` / 1024, as the script did.
-fn probe_mem_kb() -> Result<u64, Failure> {
-    if let Some(value) = env_nonempty("RB_LOW_DISK_MEM_KB") {
-        return parse_number("RB_LOW_DISK_MEM_KB", &value);
+fn probe_mem_kb(names: &Names) -> Result<u64, Failure> {
+    if let Some(value) = env_nonempty(&names.mem_kb) {
+        return parse_number(&names.mem_kb, &value);
     }
     let failed = |why: String| Failure::new(Kind::Disk, why);
     if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
@@ -208,8 +239,8 @@ fn probe_mem_kb() -> Result<u64, Failure> {
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|field| field.parse::<u64>().ok())
             .ok_or_else(|| failed("/proc/meminfo has no MemTotal".to_owned()))?;
-        let root = env_nonempty("RB_LOW_DISK_CGROUP_ROOT").unwrap_or_else(|| "/sys/fs/cgroup".to_owned());
-        let self_file = env_nonempty("RB_LOW_DISK_CGROUP_SELF").unwrap_or_else(|| "/proc/self/cgroup".to_owned());
+        let root = env_nonempty(&names.cgroup_root).unwrap_or_else(|| "/sys/fs/cgroup".to_owned());
+        let self_file = env_nonempty(&names.cgroup_self).unwrap_or_else(|| "/proc/self/cgroup".to_owned());
         if let Some(limit) = cgroup_limit_kb(Path::new(&root), Path::new(&self_file))
             && limit < mem
         {
@@ -225,15 +256,15 @@ fn probe_mem_kb() -> Result<u64, Failure> {
     text.trim().parse::<u64>().map(|bytes| bytes / 1024).map_err(|_| failed("sysctl -n hw.memsize gave no number".to_owned()))
 }
 
-fn probe_cpus() -> Result<u64, Failure> {
-    if let Some(value) = env_nonempty("RB_LOW_DISK_NPROC") {
-        return parse_number("RB_LOW_DISK_NPROC", &value);
+fn probe_cpus(names: &Names) -> Result<u64, Failure> {
+    if let Some(value) = env_nonempty(&names.nproc) {
+        return parse_number(&names.nproc, &value);
     }
     Ok(std::thread::available_parallelism().map_or(1, |cpus| u64::try_from(cpus.get()).unwrap_or(u64::MAX)))
 }
 
-fn probe_facts(target: &Path) -> Result<Facts, Failure> {
-    Ok(Facts { free_kb: probe_free_kb(target)?, mem_kb: probe_mem_kb()?, cpus: probe_cpus()? })
+fn probe_facts(target: &Path, names: &Names) -> Result<Facts, Failure> {
+    Ok(Facts { free_kb: probe_free_kb(target, names)?, mem_kb: probe_mem_kb(names)?, cpus: probe_cpus(names)? })
 }
 
 /// One line of the answer, on stdout: status lines are the product, as `--stale-triples` is.
@@ -257,16 +288,21 @@ fn exit_for(failure: &Failure) -> ExitCode {
 }
 
 /// Runs `host`: the read-only subcommands judge the facts, `prune` removes what the script removed.
-pub(crate) fn run(action: Action) -> ExitCode {
+/// `prefix` is the environment prefix of the mode's names (`RB_`, or another repository's own).
+pub(crate) fn run(action: Action, prefix: &str) -> ExitCode {
+    let names = match Names::new(prefix) {
+        Ok(names) => names,
+        Err(failure) => return exit_for(&failure),
+    };
     if let Action::Prune = action {
-        return prune();
+        return prune(&names);
     }
     let target = target_dir();
-    let settings = match parse_settings() {
+    let settings = match parse_settings(&names) {
         Ok(settings) => settings,
         Err(failure) => return exit_for(&failure),
     };
-    let facts = match probe_facts(&target) {
+    let facts = match probe_facts(&target, &names) {
         Ok(facts) => facts,
         Err(failure) => return exit_for(&failure),
     };
@@ -274,7 +310,7 @@ pub(crate) fn run(action: Action) -> ExitCode {
         Ok(explicit) => explicit,
         Err(failure) => return exit_for(&failure),
     };
-    let (on, reason) = mode(&facts, &settings);
+    let (on, reason) = mode(&facts, &settings, &names.low_disk);
     let jobs = jobs(facts.mem_kb, facts.cpus, explicit);
     match action {
         Action::Status => {
@@ -289,12 +325,12 @@ pub(crate) fn run(action: Action) -> ExitCode {
         Action::Enabled => ExitCode::from(u8::from(!on)),
         Action::Env => {
             if on {
-                out("export RB_LOW_DISK=1");
+                out(&format!("export {}=1", names.low_disk));
                 out("export CARGO_INCREMENTAL=0");
                 out("export CARGO_PROFILE_DEV_DEBUG=0");
                 out(&format!("export CARGO_BUILD_JOBS={jobs}"));
             } else {
-                out("export RB_LOW_DISK=0");
+                out(&format!("export {}=0", names.low_disk));
             }
             ExitCode::SUCCESS
         }
@@ -306,18 +342,18 @@ pub(crate) fn run(action: Action) -> ExitCode {
             out("debug = 0");
             ExitCode::SUCCESS
         }
-        Action::Preflight(arg) => preflight(arg, &target, &facts, on),
+        Action::Preflight(arg) => preflight(arg, &target, &facts, on, &names),
         Action::Prune => unreachable!("prune is handled above"),
     }
 }
 
-fn preflight(arg: Option<String>, target: &Path, facts: &Facts, on: bool) -> ExitCode {
+fn preflight(arg: Option<String>, target: &Path, facts: &Facts, on: bool, names: &Names) -> ExitCode {
     let need = match arg {
         Some(value) => match parse_number("GB", &value) {
             Ok(need) => need,
             Err(failure) => return exit_for(&failure),
         },
-        None => match parse_env_number("RB_MIN_FREE_GB", if on { 3 } else { 6 }) {
+        None => match parse_env_number(&names.min_free_gb, if on { 3 } else { 6 }) {
             Ok(need) => need,
             Err(failure) => return exit_for(&failure),
         },
@@ -378,7 +414,7 @@ fn foreign_triples(target: &Path, host: &str, known: &HashSet<String>) -> Vec<Pa
 
 /// `host prune`: every profile's `incremental/`, and the output of every target triple but the
 /// host's. Nothing is removed until rustc has answered and every path is known.
-fn prune() -> ExitCode {
+fn prune(names: &Names) -> ExitCode {
     let target = target_dir();
     if !target.is_dir() {
         out(&format!("low-disk: nothing to prune (no {})", target.display()));
@@ -405,7 +441,7 @@ fn prune() -> ExitCode {
         out("low-disk: nothing to prune");
         return ExitCode::SUCCESS;
     }
-    let before = match probe_free_kb(&target) {
+    let before = match probe_free_kb(&target, names) {
         Ok(before) => before,
         Err(failure) => return exit_for(&failure),
     };
@@ -425,7 +461,7 @@ fn prune() -> ExitCode {
         out("low-disk: nothing to prune");
         return ExitCode::SUCCESS;
     }
-    let after = match probe_free_kb(&target) {
+    let after = match probe_free_kb(&target, names) {
         Ok(after) => after,
         Err(failure) => return exit_for(&failure),
     };
@@ -447,17 +483,19 @@ mod tests {
         Facts { free_kb: free_gib * GIB, mem_kb: mem_gib * GIB, cpus }
     }
 
+    const RB: &str = "RB_LOW_DISK";
+
     #[test]
     fn low_disk_mode_table() {
         let roomy = facts(100, 16, 4);
-        assert_eq!(mode(&roomy, &settings(None, 20, 8)), (false, "100.0 GB free, 16.0 GB RAM".to_owned()));
-        assert_eq!(mode(&facts(9, 16, 4), &settings(None, 20, 8)), (true, "9.0 GB free, under 20".to_owned()));
+        assert_eq!(mode(&roomy, &settings(None, 20, 8), RB), (false, "100.0 GB free, 16.0 GB RAM".to_owned()));
+        assert_eq!(mode(&facts(9, 16, 4), &settings(None, 20, 8), RB), (true, "9.0 GB free, under 20".to_owned()));
         let low_ram = Facts { mem_kb: 3_984_588, ..roomy };
-        assert_eq!(mode(&low_ram, &settings(None, 20, 8)), (true, "3.8 GB RAM, under 8".to_owned()));
+        assert_eq!(mode(&low_ram, &settings(None, 20, 8), RB), (true, "3.8 GB RAM, under 8".to_owned()));
         // The thresholds are exclusive: exactly 20 GiB free and 8 GiB of RAM is roomy.
-        assert!(!mode(&facts(20, 8, 4), &settings(None, 20, 8)).0);
-        assert!(mode(&facts(100, 16, 4), &settings(None, 20, 32)).0, "a raised RAM threshold");
-        assert!(!mode(&facts(9, 16, 4), &settings(None, 5, 8)).0, "a lowered free threshold");
+        assert!(!mode(&facts(20, 8, 4), &settings(None, 20, 8), RB).0);
+        assert!(mode(&facts(100, 16, 4), &settings(None, 20, 32), RB).0, "a raised RAM threshold");
+        assert!(!mode(&facts(9, 16, 4), &settings(None, 5, 8), RB).0, "a lowered free threshold");
     }
 
     #[test]
@@ -465,8 +503,8 @@ mod tests {
         for free in [0, GIB, 9 * GIB, 100 * GIB] {
             for mem in [0, GIB, 16 * GIB] {
                 let any = Facts { free_kb: free, mem_kb: mem, cpus: 4 };
-                assert_eq!(mode(&any, &settings(Some(true), 20, 8)), (true, "RB_LOW_DISK=1".to_owned()));
-                assert_eq!(mode(&any, &settings(Some(false), 20, 8)), (false, "RB_LOW_DISK=0".to_owned()));
+                assert_eq!(mode(&any, &settings(Some(true), 20, 8), RB), (true, "RB_LOW_DISK=1".to_owned()));
+                assert_eq!(mode(&any, &settings(Some(false), 20, 8), RB), (false, "RB_LOW_DISK=0".to_owned()));
             }
         }
     }
