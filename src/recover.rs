@@ -430,7 +430,8 @@ fn exit_status(status: std::process::ExitStatus) -> u8 {
 }
 
 /// `CARGO_TARGET_DIR`, else `target` at the repository's root, else in the current directory. Absolute.
-fn target_dir() -> PathBuf {
+/// Shared with `prune --cap` (`cap.rs`).
+pub(crate) fn target_dir() -> PathBuf {
     let here = std::env::current_dir().unwrap_or_default();
     if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|d| !d.is_empty()) {
         return here.join(dir);
