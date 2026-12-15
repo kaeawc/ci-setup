@@ -1713,3 +1713,15 @@ echo "cargo $*" >>"$CALLS"
         assert!(text(&out.stderr).contains("--tool"), "{}", text(&out.stderr));
     }
 }
+
+#[test]
+fn license_is_one_choice_everywhere() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let read = |f: &str| std::fs::read_to_string(format!("{root}/{f}")).unwrap();
+    assert!(read("Cargo.toml").contains("license = \"FSL-1.1-ALv2\""));
+    assert!(read("LICENSE-FSL.md").contains("Copyright 2026 Jason Pearson"));
+    assert!(read("README.md").contains("FSL-1.1-ALv2"));
+    for old in ["LICENSE-MIT", "LICENSE-APACHE", "LICENSE"] {
+        assert!(!std::path::Path::new(&format!("{root}/{old}")).exists(), "{old}");
+    }
+}
