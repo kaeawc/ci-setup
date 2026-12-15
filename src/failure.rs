@@ -5,6 +5,8 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Kind {
+    /// `prune --caches` holds more than --budget allows.
+    Budget = 1,
     /// A bad option, or a variable GitHub sets is missing. clap uses 2 too.
     Usage = 2,
     /// git could not fetch or check out the commit.

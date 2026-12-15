@@ -19,6 +19,8 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   `.fingerprint` that it doesn't. Only a name of the shape `name-<16 hex>` (cargo up to 1.99), or a unit directory `build/<package>/<16 hex>` (1.100), is ever deleted: an unknown name is kept.
 - `src/cap.rs`: `prune --cap`, `--stamp` and `--stale-triples`: keep a persistent `target` dir under a size cap, in stages
   (untouched `incremental/` dirs, all of `incremental/`, triples the job didn't build, then emptying), the port of rust-build's `target-cap.sh`.
+- `src/caches.rs`: `prune --caches`: the Actions caches against a budget: each key grouped without its hashes (per ref),
+  the superseded copies (the newest of a group stays) and the report. No I/O: `github.rs` lists and deletes the entries.
 - `src/recover.rs`: `ci-setup recover`: the broken-cache table, the stderr matcher and the run, fix, retry loop, all
   pure; `Real` alone runs the step and removes paths, only inside the target dir and never through a symlink.
 - `src/tools.rs`: `--tool`: a sibling tool that `tools.json` pins, downloaded, checked against its SHA-256, unpacked by

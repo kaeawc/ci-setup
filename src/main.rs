@@ -1,5 +1,6 @@
 //! Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dependency cache, at the same time.
 
+mod caches;
 mod cap;
 mod code;
 mod download;
@@ -33,7 +34,7 @@ use ureq::Agent;
 use code::{Code, Limits};
 use download::Download;
 use failure::{Failure, Kind};
-use github::{Cache, Found, Repo};
+use github::{ActionCaches, Cache, Found, Repo};
 use place::Places;
 use plan::Lookup;
 use tools::Tool;
@@ -45,7 +46,7 @@ use unpack::Stage;
     version,
     about,
     after_help = "Run it through the action: GitHub gives the cache service's address and token only to actions.\n\n\
-                  Exit codes: 0 ready (a cache that missed is named), 2 bad usage, 3 git failed, 4 no \
+                  Exit codes: 0 ready (a cache that missed is named), 1 `prune --caches` over its budget, 2 bad usage, 3 git failed, 4 no \
                   rust-toolchain.toml or Cargo.lock at the commit, 5 GitHub's API, the cache service or a download failed, \
                   6 a damaged archive, 7 an archive that names a path outside its own, 8 rustup failed, 9 a disk \
                   error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
@@ -108,6 +109,10 @@ struct Recover {
 }
 
 #[derive(Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is a flag clap is given; prune_target, cap_mode and caches_mode refuse the combinations"
+)]
 struct Prune {
     /// A profile's directory, such as `target/debug`. Repeatable: give those the job built.
     #[arg(long, value_name = "DIR", default_value = "target/debug")]
@@ -128,6 +133,21 @@ struct Prune {
     /// the git root, else `./target`]. A relative dir is against the current directory.
     #[arg(long, value_name = "DIR")]
     target_dir: Option<PathBuf>,
+    /// Report the repository's Actions caches against their budget, grouping each key without its
+    /// hashes (per ref) so the superseded copies show. The port of rust-build's `cache-budget.sh`
+    /// and `cache-prune.sh`.
+    #[arg(long)]
+    caches: bool,
+    /// The budget, in bytes: digits only. Only with `--caches` [default: 8 GiB].
+    #[arg(long, value_name = "BYTES")]
+    budget: Option<String>,
+    /// With `--caches`: delete each superseded entry after reporting; exit 1 only if still over
+    /// the budget once they are gone.
+    #[arg(long)]
+    delete: bool,
+    /// With `--caches`: print the superseded entries' ids, one per line, and nothing else.
+    #[arg(long)]
+    stale: bool,
     /// What each cargo command of the job prints when run again with `--message-format=json`; `-` or none is
     /// stdin. A file is a command, and what any of them uses stays.
     #[arg(value_name = "MESSAGES")]
@@ -213,6 +233,9 @@ fn main() -> ExitCode {
 
 /// Reads every command's messages first, and deletes only when all of them and all directories were understood.
 fn prune_target(prune: &Prune) -> Result<(), Kind> {
+    if prune.caches || prune.delete || prune.stale || prune.budget.is_some() {
+        return caches_mode(prune);
+    }
     if prune.cap.is_some() || prune.stamp || prune.stale_triples || prune.target_dir.is_some() {
         return cap_mode(prune);
     }
@@ -240,6 +263,115 @@ fn prune_target(prune: &Prune) -> Result<(), Kind> {
         say::log(&f.to_string());
         f.kind
     })
+}
+
+/// `--caches`: the repository's Actions caches against a budget, alone and with no messages, no
+/// `--profile-dir` of the caller's and none of the cap modes. `--delete` and `--stale` go only
+/// with it, and `--stale` with neither `--budget` nor `--delete`. The whole list is read before
+/// anything is deleted, so a failed page deletes nothing.
+fn caches_mode(prune: &Prune) -> Result<(), Kind> {
+    let refuse = |what: String| {
+        say::log(&what);
+        Kind::Usage
+    };
+    if !prune.caches {
+        return Err(refuse("--delete, --stale and --budget go with --caches".to_owned()));
+    }
+    if prune.stale && (prune.delete || prune.budget.is_some()) {
+        return Err(refuse("--stale takes neither --budget nor --delete".to_owned()));
+    }
+    if prune.cap.is_some() || prune.stamp || prune.stale_triples || prune.target_dir.is_some() {
+        return Err(refuse("--caches takes none of --cap, --stamp, --stale-triples or --target-dir".to_owned()));
+    }
+    if !prune.messages.is_empty() {
+        return Err(refuse("--caches takes no cargo messages".to_owned()));
+    }
+    if prune.profile_dir != vec![PathBuf::from("target/debug")] {
+        return Err(refuse("--profile-dir does not go with --caches".to_owned()));
+    }
+    let budget = match &prune.budget {
+        None => caches::DEFAULT_BUDGET,
+        Some(text) => {
+            let parsed = (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse::<u64>().ok()).flatten();
+            match parsed {
+                Some(budget) => budget,
+                None => return Err(refuse(format!("--budget {text:?} is not a number of bytes: digits only"))),
+            }
+        }
+    };
+    let repo = match var("GITHUB_REPOSITORY") {
+        Ok(repo) => repo,
+        Err(f) => {
+            say::log(&f.to_string());
+            return Err(f.kind);
+        }
+    };
+    let api = env::var("GITHUB_API_URL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "https://api.github.com".to_owned());
+    let token = env::var("GITHUB_TOKEN").ok().filter(|v| !v.is_empty());
+    let agent = download::agent();
+    let client = ActionCaches { agent: &agent, api: &api, name: &repo, token: token.as_deref() };
+    let entries = match client.list() {
+        Ok(entries) => entries,
+        Err(f) => {
+            say::log(&f.to_string());
+            return Err(f.kind);
+        }
+    };
+    if prune.stale {
+        print_stale_ids(&caches::stale(&entries));
+        return Ok(());
+    }
+    let (text, over) = caches::report(&entries, budget);
+    print_report(&text);
+    if let Err(f) = append_summary(&text) {
+        say::log(&f.to_string());
+        return Err(f.kind);
+    }
+    if !prune.delete {
+        return if over { Err(Kind::Budget) } else { Ok(()) };
+    }
+    let stale = caches::stale(&entries);
+    let freed = entries.iter().filter(|entry| stale.contains(&entry.id)).fold(0_u64, |sum, entry| sum.saturating_add(entry.size));
+    let mut deleted = 0_usize;
+    for id in &stale {
+        match client.delete(*id) {
+            Ok(()) => {
+                deleted += 1;
+                say::log(&format!("deleted superseded cache {id}"));
+            }
+            Err(f) => {
+                say::log(&format!("{f}: {deleted} superseded entries deleted first"));
+                return Err(f.kind);
+            }
+        }
+    }
+    say::log(&format!("cache-prune: {deleted} superseded entries deleted"));
+    let total = entries.iter().fold(0_u64, |sum, entry| sum.saturating_add(entry.size));
+    if total.saturating_sub(freed) > budget { Err(Kind::Budget) } else { Ok(()) }
+}
+
+#[expect(clippy::print_stdout, reason = "--caches prints the report, as cache-budget.sh did")]
+fn print_report(text: &str) {
+    println!("{text}");
+}
+
+#[expect(clippy::print_stdout, reason = "--stale prints the ids it found, one per line")]
+fn print_stale_ids(ids: &[u64]) {
+    for id in ids {
+        println!("{id}");
+    }
+}
+
+/// Appends the report, without its `::` command lines, to `$GITHUB_STEP_SUMMARY` when set.
+fn append_summary(text: &str) -> Result<(), Failure> {
+    let Some(file) = env::var("GITHUB_STEP_SUMMARY").ok().filter(|v| !v.is_empty()) else { return Ok(()) };
+    let mut kept = String::new();
+    for line in text.lines().filter(|line| !line.starts_with("::")) {
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    let written = OpenOptions::new().append(true).create(true).open(&file).and_then(|mut f| f.write_all(kept.as_bytes()));
+    written.map_err(|e| Failure::new(Kind::Disk, format!("{file}: {e}")))
 }
 
 /// One of `--cap`, `--stamp` and `--stale-triples`, alone and with no messages and no `--profile-dir` of

@@ -148,6 +148,16 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   each `target/<triple>/` the job didn't build, and only then everything but `CACHEDIR.TAG`.
   `--stale-triples` prints those triples, one per line. `--target-dir` (default `$CARGO_TARGET_DIR`, else `target` at
   the git root) says which dir; a missing, symlinked or untagged dir is left alone.
+- `prune --caches` reports the repository's Actions caches against a budget (default 8 GiB, `--budget <BYTES>` with
+  digits only), the port of rust-build's `cache-budget.sh` and `cache-prune.sh`. Each key is grouped without a
+  trailing `-again` and its last segment of more than 7 lowercase hex digits, and a `deps-` key also without its
+  40-hex lockfile segment, per ref: the newest copy of a group stays and the older ones are stale, warned about in
+  the report (which also lands, without its `::` lines, in `$GITHUB_STEP_SUMMARY`). Over the budget is exit code 1.
+  `--stale` prints the stale ids, one per line, and nothing else. `--delete` deletes the stale ones after the
+  report, stops at the first failure (5, saying how many went first), and is 1 only if still over the budget once
+  they are gone. It reads `GITHUB_REPOSITORY`, `GITHUB_API_URL` (default `https://api.github.com`) and optionally
+  `GITHUB_TOKEN`, and lists every page before deleting anything. It takes the place of the messages prune and of
+  the cap modes: together they are usage errors.
 - Measured on this repository (`cargo test --no-run`, then `codegen-units = 64` under `[profile.dev]` and again, then
   `cargo test --no-run --message-format=json > m.json && ci-setup prune m.json`; x86_64 Linux VM, 4 cores, 2026-12-13):
   `target` was 220 MB, then 393 MB, then 275 MB, of which `incremental`, which `prune` leaves, is 90 MB. The next build

@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use ureq::{Agent, Body, http::Response};
 
+use crate::caches::Entry as CacheEntry;
 use crate::download::{Miss, refused, transport, with_retries};
 use crate::failure::{Failure, Kind};
 use crate::plan::{self, Lookup};
@@ -80,6 +81,96 @@ impl Repo<'_> {
         });
         read.map_err(|why| Failure::new(kind, format!("{what} at {}: {why}", self.sha)))
     }
+}
+
+/// The repository's Actions caches, through the REST API: listing them whole, and deleting one by id.
+/// The token goes only in the Authorization header, and is never printed.
+pub(crate) struct ActionCaches<'a> {
+    pub(crate) agent: &'a Agent,
+    pub(crate) api: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) token: Option<&'a str>,
+}
+
+impl ActionCaches<'_> {
+    /// Every entry, page by page until an empty one. All pages are read before anything is
+    /// deleted on the strength of the list, so a failed page fails here and deletes nothing.
+    pub(crate) fn list(&self) -> Result<Vec<CacheEntry>, Failure> {
+        let mut entries = Vec::new();
+        let mut page = 1_u64;
+        loop {
+            let url = format!("{}/repos/{}/actions/caches?per_page=100&page={page}", self.api.trim_end_matches('/'), self.name);
+            let body = with_retries(|| {
+                let mut get = self.agent.get(&url).header("Accept", "application/vnd.github+json");
+                if let Some(token) = self.token {
+                    get = get.header("Authorization", format!("Bearer {token}"));
+                }
+                let res = get.call().map_err(|e| transport(&e))?;
+                match res.status().as_u16() {
+                    200 => {
+                        let mut res = res;
+                        res.body_mut().with_config().limit(MOST).read_to_vec().map_err(|e| transport(&e))
+                    }
+                    403 => {
+                        let mut res = res;
+                        if limited(&mut res) {
+                            Err(Miss::Retry("the server answered 403: too many requests".to_owned()))
+                        } else {
+                            Err(refused(403))
+                        }
+                    }
+                    status => Err(refused(status)),
+                }
+            })
+            .map_err(|why| Failure::new(Kind::Cache, format!("listing the Actions caches (page {page}): {why}")))?;
+            let page_entries = cache_page(&body)?;
+            if page_entries.is_empty() {
+                return Ok(entries);
+            }
+            entries.extend(page_entries);
+            page += 1;
+        }
+    }
+
+    /// Deletes one entry by id. Anything but the 204 GitHub answers is an error.
+    pub(crate) fn delete(&self, id: u64) -> Result<(), Failure> {
+        let url = format!("{}/repos/{}/actions/caches/{id}", self.api.trim_end_matches('/'), self.name);
+        let mut delete = self.agent.delete(&url).header("Accept", "application/vnd.github+json");
+        if let Some(token) = self.token {
+            delete = delete.header("Authorization", format!("Bearer {token}"));
+        }
+        let failed = |why: String| Failure::new(Kind::Cache, format!("deleting cache {id}: {why}"));
+        let res = delete.call().map_err(|e| match transport(&e) {
+            Miss::Retry(why) | Miss::Final(why) => failed(why),
+        })?;
+        match res.status().as_u16() {
+            204 => Ok(()),
+            status => Err(failed(format!("the server answered {status}"))),
+        }
+    }
+}
+
+/// One page of the list: `actions_caches` with each entry's id, key, size, ref and last access.
+/// Anything else is a malformed answer, and so a `Cache` failure.
+fn cache_page(body: &[u8]) -> Result<Vec<CacheEntry>, Failure> {
+    let bad = || Failure::new(Kind::Cache, "the Actions caches list makes no sense");
+    let answer: Value = serde_json::from_slice(body).map_err(|_| bad())?;
+    let list = answer.get("actions_caches").and_then(Value::as_array).ok_or_else(bad)?;
+    let mut entries = Vec::with_capacity(list.len());
+    for item in list {
+        let field = |name: &str| item.get(name);
+        let (Some(id), Some(key), Some(size), Some(reference), Some(accessed)) = (
+            field("id").and_then(Value::as_u64),
+            field("key").and_then(Value::as_str),
+            field("size_in_bytes").and_then(Value::as_u64),
+            field("ref").and_then(Value::as_str),
+            field("last_accessed_at").and_then(Value::as_str),
+        ) else {
+            return Err(bad());
+        };
+        entries.push(CacheEntry { id, key: key.to_owned(), size, ref_: reference.to_owned(), accessed: accessed.to_owned() });
+    }
+    Ok(entries)
 }
 
 /// Whether a 403 is one of GitHub's limits, for an hour's requests or for too many at once, and not a refusal. The
