@@ -46,8 +46,8 @@ pub(crate) struct Settings {
 }
 
 /// The environment variable names of the mode: rust-build's `RB_` prefix by default, or another
-/// repository's own (`TOT_`, `MEK_`, ...), so a copy in a repository whose low-disk script was
-/// renamed for it can drop that copy without renaming its interface.
+/// repository's own (such as `TOT_`), so a copy in a repository whose low-disk script was renamed
+/// for it can drop that copy without renaming its interface.
 pub(crate) struct Names {
     low_disk: String,
     free_gb: String,
