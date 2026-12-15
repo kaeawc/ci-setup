@@ -930,6 +930,23 @@ fn asks_for_what_actions_cache_saved() {
     );
 }
 
+/// A scratch directory under `CARGO_TARGET_TMPDIR` that removes itself on drop, on a panic too.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+/// `name-<pid>` under `CARGO_TARGET_TMPDIR`, cleared first if an earlier run left it.
+fn scratch(name: &str) -> Scratch {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    fs::create_dir_all(&dir).expect("mkdir");
+    Scratch(dir)
+}
+
 mod prune {
     use super::*;
     use std::io::Write as _;
@@ -940,10 +957,9 @@ mod prune {
     const OLD: &str = "1111111111111111";
 
     /// A `target/debug` with a crate built for hash `A`, one for `B`, and one for `OLD`, which no build uses any more.
-    fn target(name: &str) -> std::path::PathBuf {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-{name}-{}", std::process::id()));
-        drop(fs::remove_dir_all(&dir));
-        let profile = dir.join("target/debug");
+    fn target(name: &str) -> (Scratch, std::path::PathBuf) {
+        let dir = scratch(&format!("prune-{name}"));
+        let profile = dir.0.join("target/debug");
         for hash in [A, B, OLD] {
             for path in [
                 format!("deps/libfoo-{hash}.rlib"),
@@ -955,7 +971,7 @@ mod prune {
                 fs::write(profile.join(path), "built").expect("write");
             }
         }
-        profile
+        (dir, profile)
     }
 
     /// What `cargo build --message-format=json` prints for units with this hash.
@@ -976,8 +992,8 @@ mod prune {
 
     #[test]
     fn a_tool_is_not_a_step_of_prune() {
-        let root = target("tool").parent().and_then(Path::parent).expect("root").to_owned();
-        let profile = root.join("target/debug");
+        let (_dir, profile) = target("tool");
+        let root = profile.parent().and_then(Path::parent).expect("root").to_owned();
         let before = left(&profile);
         let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
         command.args(["--tools-file", "tools.json", "--tool", "repo-rules", "prune", "--profile-dir"]).arg(&profile);
@@ -1001,7 +1017,7 @@ mod prune {
 
     #[test]
     fn keeps_what_any_command_uses_and_deletes_the_rest() {
-        let profile = target("union");
+        let (_dir, profile) = target("union");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let (tests, clippy) = (root.join("tests.json"), root.join("clippy.json"));
         messages(&tests, A);
@@ -1024,7 +1040,7 @@ mod prune {
 
     #[test]
     fn reads_stdin_without_files() {
-        let profile = target("stdin");
+        let (_dir, profile) = target("stdin");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let file = root.join("m.json");
         messages(&file, A);
@@ -1038,7 +1054,7 @@ mod prune {
 
     #[test]
     fn names_it_does_not_know_stay() {
-        let profile = target("unknown");
+        let (_dir, profile) = target("unknown");
         let root = profile.parent().and_then(Path::parent).expect("root");
         for path in [
             "deps/libfoo-0123456789ABCDEF.rlib",
@@ -1069,7 +1085,7 @@ mod prune {
     /// Deletes nothing, and says 10.
     #[test]
     fn messages_it_cannot_use_delete_nothing() {
-        let profile = target("nothing");
+        let (_dir, profile) = target("nothing");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let before = left(&profile);
         let (good, empty, other) = (root.join("good.json"), root.join("empty.json"), root.join("other.json"));
@@ -1098,7 +1114,7 @@ mod prune {
     /// A file of two commands, the first failed: the last one's success doesn't make it an answer.
     #[test]
     fn a_failed_command_before_a_good_one_deletes_nothing() {
-        let profile = target("two");
+        let (_dir, profile) = target("two");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let before = left(&profile);
         let good = root.join("good.json");
@@ -1115,7 +1131,7 @@ mod prune {
     /// A failed command, or one cut short, doesn't name every unit: it deletes nothing, and says 10.
     #[test]
     fn a_failed_or_cut_short_command_deletes_nothing() {
-        let profile = target("unfinished");
+        let (_dir, profile) = target("unfinished");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let before = left(&profile);
         let good = root.join("good.json");
@@ -1134,7 +1150,7 @@ mod prune {
     /// A symlinked `deps` or profile directory is not followed out of `target`.
     #[test]
     fn a_symlinked_directory_is_not_followed() {
-        let profile = target("symlink");
+        let (_dir, profile) = target("symlink");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let file = root.join("m.json");
         messages(&file, A);
@@ -1152,7 +1168,7 @@ mod prune {
 
     #[test]
     fn a_directory_that_is_no_profile_is_bad_usage() {
-        let profile = target("usage");
+        let (_dir, profile) = target("usage");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let file = root.join("m.json");
         messages(&file, A);
@@ -1162,10 +1178,9 @@ mod prune {
     }
 
     /// A `target/debug` of cargo 1.100: no `deps` and no `.fingerprint`, a unit is `build/<package>/<hash>/`.
-    fn split_target(name: &str) -> std::path::PathBuf {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-{name}-{}", std::process::id()));
-        drop(fs::remove_dir_all(&dir));
-        let profile = dir.join("target/debug");
+    fn split_target(name: &str) -> (Scratch, std::path::PathBuf) {
+        let dir = scratch(&format!("prune-{name}"));
+        let profile = dir.0.join("target/debug");
         for hash in [A, B, OLD] {
             for path in [format!("build/foo/{hash}/out/libfoo-{hash}.rlib"), format!("build/foo/{hash}/fingerprint/lib-foo")] {
                 fs::create_dir_all(profile.join(&path).parent().expect("parent")).expect("mkdir");
@@ -1173,7 +1188,7 @@ mod prune {
             }
         }
         fs::create_dir_all(profile.join("incremental/foo-1abc")).expect("mkdir");
-        profile
+        (dir, profile)
     }
 
     fn split_messages(file: &Path, hash: &str) {
@@ -1185,7 +1200,7 @@ mod prune {
 
     #[test]
     fn the_layout_of_cargo_1_100_is_pruned() {
-        let profile = split_target("split");
+        let (_dir, profile) = split_target("split");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let (tests, clippy) = (root.join("tests.json"), root.join("clippy.json"));
         split_messages(&tests, A);
@@ -1201,7 +1216,7 @@ mod prune {
 
     #[test]
     fn the_layout_of_cargo_1_100_with_no_hash_the_messages_name_is_exit_10() {
-        let profile = split_target("split-nothing");
+        let (_dir, profile) = split_target("split-nothing");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let file = root.join("m.json");
         split_messages(&file, "3333333333333333");
@@ -1230,8 +1245,8 @@ mod prune {
     }
 
     fn real_cargo(version: &str) {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-real-{version}-{}", std::process::id()));
-        drop(fs::remove_dir_all(&root));
+        let dir = scratch(&format!("prune-real-{version}"));
+        let root = dir.0.clone();
         let project = root.join("p");
         for (path, text) in [
             (
@@ -1285,7 +1300,7 @@ mod prune {
 
     #[test]
     fn a_disk_that_refuses_is_its_own_error() {
-        let profile = target("disk");
+        let (_dir, profile) = target("disk");
         let root = profile.parent().and_then(Path::parent).expect("root");
         let file = root.join("m.json");
         messages(&file, A);
@@ -1327,9 +1342,9 @@ mod prune {
 
     /// The fake target of `target-cap.test.sh`: one crate's incremental dir untouched, one touched; a
     /// cross triple not built, one built; a doc dir. Returns its root and the target dir in it.
-    fn cap_tree(name: &str) -> (PathBuf, PathBuf) {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-cap-{name}-{}", std::process::id()));
-        drop(fs::remove_dir_all(&root));
+    fn cap_tree(name: &str) -> (Scratch, PathBuf, PathBuf) {
+        let dir = scratch(&format!("prune-cap-{name}"));
+        let root = dir.0.clone();
         let target = root.join("target");
         let blob = |path: &Path, kib: usize| {
             fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -1356,7 +1371,7 @@ mod prune {
         cap_set_time(&stamp, cap_time(CAP_AT));
         cap_set_time(&target.join("debug/incremental/new_crate-2"), SystemTime::now());
         cap_set_time(&target.join(format!("aarch64-apple-darwin/ci/build/y/{A}/out/liby.rlib")), SystemTime::now());
-        (root, target)
+        (dir, root, target)
     }
 
     fn cap_run(root: &Path, target: &Path, args: &[&str]) -> std::process::Output {
@@ -1371,7 +1386,7 @@ mod prune {
 
     #[test]
     fn cap_under_the_cap_removes_nothing() {
-        let (root, target) = cap_tree("under");
+        let (_dir, root, target) = cap_tree("under");
         let out = cap_run(&root, &target, &["--cap", "64M"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
         assert!(cap_said(&out).contains("under the cap"), "{}", cap_said(&out));
@@ -1381,7 +1396,7 @@ mod prune {
     /// The done criterion: over by less than the untouched incremental state, only that goes.
     #[test]
     fn cap_removes_only_the_untouched_incremental_crate() {
-        let (root, target) = cap_tree("untouched-inc");
+        let (_dir, root, target) = cap_tree("untouched-inc");
         let out = cap_run(&root, &target, &["--cap", "5M"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
         assert!(cap_said(&out).contains("removed 1 incremental dirs"), "{}", cap_said(&out));
@@ -1395,7 +1410,7 @@ mod prune {
 
     #[test]
     fn cap_then_removes_all_incremental() {
-        let (root, target) = cap_tree("all-inc");
+        let (_dir, root, target) = cap_tree("all-inc");
         let out = cap_run(&root, &target, &["--cap", "3584K"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
         assert!(cap_said(&out).contains("removed 1 incremental/ dirs, this job's too"), "{}", cap_said(&out));
@@ -1408,7 +1423,7 @@ mod prune {
 
     #[test]
     fn cap_then_removes_the_triple_this_job_did_not_build() {
-        let (root, target) = cap_tree("triples");
+        let (_dir, root, target) = cap_tree("triples");
         let out = cap_run(&root, &target, &["--cap", "2M"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
         assert!(!cap_said(&out).contains("emptying"), "{}", cap_said(&out));
@@ -1419,7 +1434,7 @@ mod prune {
 
     #[test]
     fn cap_emptying_keeps_only_the_tag() {
-        let (root, target) = cap_tree("wipe");
+        let (_dir, root, target) = cap_tree("wipe");
         let out = cap_run(&root, &target, &["--cap", "512K"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
         assert!(cap_said(&out).contains("emptying"), "{}", cap_said(&out));
@@ -1431,7 +1446,7 @@ mod prune {
 
     #[test]
     fn cap_without_a_stamp_says_so_and_skips_what_needs_one() {
-        let (root, target) = cap_tree("no-stamp");
+        let (_dir, root, target) = cap_tree("no-stamp");
         fs::remove_file(target.join(".target-cap-stamp")).expect("remove the stamp");
         let out = cap_run(&root, &target, &["--cap", "5M"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
@@ -1439,7 +1454,7 @@ mod prune {
         assert!(!target.join("debug/incremental").exists(), "all of incremental/ goes");
         assert!(target.join("wasm32-unknown-unknown").exists(), "no triple is told apart, so none goes");
 
-        let (root, target) = cap_tree("no-stamp-wipe");
+        let (_dir, root, target) = cap_tree("no-stamp-wipe");
         fs::remove_file(target.join(".target-cap-stamp")).expect("remove the stamp");
         let out = cap_run(&root, &target, &["--cap", "512K"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
@@ -1450,7 +1465,7 @@ mod prune {
 
     #[test]
     fn cap_stale_triples_prints_only_the_untouched_triple() {
-        let (root, target) = cap_tree("stale");
+        let (_dir, root, target) = cap_tree("stale");
         let out = cap_run(&root, &target, &["--stale-triples"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
         let wasm = target.join("wasm32-unknown-unknown");
@@ -1463,7 +1478,7 @@ mod prune {
 
     #[test]
     fn cap_without_a_tag_removes_nothing() {
-        let (root, target) = cap_tree("untagged");
+        let (_dir, root, target) = cap_tree("untagged");
         fs::remove_file(target.join("CACHEDIR.TAG")).expect("remove the tag");
         let out = cap_run(&root, &target, &["--cap", "1K"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
@@ -1473,7 +1488,7 @@ mod prune {
 
     #[test]
     fn cap_never_removes_through_a_symlinked_target() {
-        let (root, target) = cap_tree("symlink");
+        let (_dir, root, target) = cap_tree("symlink");
         let real = root.join("real");
         fs::rename(&target, &real).expect("rename");
         symlink(&real, &target).expect("symlink");
@@ -1485,9 +1500,8 @@ mod prune {
 
     #[test]
     fn cap_missing_target_is_left_alone() {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-cap-missing-{}", std::process::id()));
-        drop(fs::remove_dir_all(&root));
-        fs::create_dir_all(&root).expect("mkdir");
+        let dir = scratch("prune-cap-missing");
+        let root = dir.0.clone();
         let target = root.join("nowhere");
         let out = cap_run(&root, &target, &["--cap", "1K"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
@@ -1500,9 +1514,8 @@ mod prune {
 
     #[test]
     fn cap_stamp_creates_the_dir_and_the_stamp() {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-cap-stamp-{}", std::process::id()));
-        drop(fs::remove_dir_all(&root));
-        fs::create_dir_all(&root).expect("mkdir");
+        let dir = scratch("prune-cap-stamp");
+        let root = dir.0.clone();
         let target = root.join("made/by/stamp");
         let out = cap_run(&root, &target, &["--stamp"]);
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
@@ -1521,7 +1534,7 @@ mod prune {
     #[test]
     fn cap_bad_sizes_are_usage_errors_and_remove_nothing() {
         for (n, bad) in ["", "10T", "-5", "1.5G", "99999999999"].iter().enumerate() {
-            let (root, target) = cap_tree(&format!("bad{n}"));
+            let (_dir, root, target) = cap_tree(&format!("bad{n}"));
             let out = cap_run(&root, &target, &["--cap", bad]);
             assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", cap_said(&out));
             assert!(target.join("debug/incremental/old_crate-1").exists(), "{bad:?} removed something");
@@ -1531,7 +1544,7 @@ mod prune {
 
     #[test]
     fn cap_modes_refuse_each_other_and_messages() {
-        let (root, target) = cap_tree("modes");
+        let (_dir, root, target) = cap_tree("modes");
         let file = root.join("m.json");
         fs::write(&file, "{}\n").expect("write");
         for (args, want) in [
@@ -1574,7 +1587,7 @@ mod prune {
 
     #[test]
     fn cap_defaults_to_cargo_target_dir() {
-        let (root, target) = cap_tree("default");
+        let (_dir, root, target) = cap_tree("default");
         let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
         let out = command
             .arg("prune")
