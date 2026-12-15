@@ -2466,6 +2466,282 @@ mod host {
     }
 }
 
+/// `ci-setup workspace-cache`: workspace-cache.test.sh's fake half. The real-build half is not
+/// ported (it needs a pinned-toolchain workspace build inside the test): the fabricated 1.100-layout
+/// tree covers layout detection, and the real proof belongs to the rust-build migration.
+mod workspace {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::{Output, Stdio};
+    use std::time::{Duration, SystemTime};
+
+    const H: &str = "0123456789abcdef";
+    const G: &str = "fedcba9876543210";
+    const TRIPLE_PROFILE: &str = "x86_64-pc-windows-msvc/ci";
+    /// 2026-01-02 03:04:05.678 UTC.
+    const ARTIFACT_SECS: i64 = 1_767_323_045;
+    const OLD: i64 = 946_684_800;
+    const CARGO_OK: &str = "[ \"$1\" = metadata ] || exit 1; echo '{\"packages\":[{\"name\":\"demo-core\"},{\"name\":\"demo\"}]}'";
+
+    struct Ws {
+        job: Job,
+        repo: PathBuf,
+    }
+
+    impl Ws {
+        fn new(name: &str) -> Self {
+            let job = Job::new(name);
+            job.program("cargo", CARGO_OK);
+            let repo = job.workspace.clone();
+            for (path, text) in [
+                ("src/a.rs", "a\n"),
+                ("src/b.rs", "b\n"),
+                ("src/c.rs", "c\n"),
+                ("Cargo.toml", "[package]\n"),
+                (".cargo/config.toml", "[build]\n"),
+                (".gitignore", "/target\n"),
+            ] {
+                write_at(&repo, path, text);
+            }
+            let ws = Self { job, repo };
+            ws.git(&["init", "--quiet", "--initial-branch=main"]);
+            ws.commit("one");
+            ws
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&self.repo)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).expect("UTF-8").trim().to_owned()
+        }
+
+        fn commit(&self, message: &str) -> String {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "--quiet", &format!("--message={message}")]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            self.job.command(args).current_dir(&self.repo).stdin(Stdio::null()).output().expect("run ci-setup")
+        }
+
+        fn workspace(&self, args: &[&str]) -> Output {
+            self.run(&[&["workspace-cache"][..], args].concat())
+        }
+
+        /// A unit as cargo 1.100 lays it out: `build/<package>/<hash>/{fingerprint,out}`.
+        fn unit(&self, profile: &str, package: &str, hash: &str, fingerprint: &str) {
+            let base = self.repo.join("target").join(profile).join("build").join(package).join(hash);
+            fs::create_dir_all(base.join("fingerprint")).and_then(|()| fs::create_dir_all(base.join("out"))).expect("mkdir");
+            fs::write(base.join("fingerprint").join(fingerprint), "x").expect("write");
+        }
+
+        fn touch_tracked(&self) {
+            let when = SystemTime::now();
+            for path in self.git(&["ls-files"]).lines() {
+                if !path.is_empty() {
+                    set_time(&self.repo.join(path), when);
+                }
+            }
+        }
+    }
+
+    fn write_at(repo: &Path, rel: &str, text: &str) {
+        let path = repo.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).and_then(|()| fs::write(&path, text)).expect("write");
+    }
+
+    fn set_time(path: &Path, when: SystemTime) {
+        fs::File::open(path).and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(when))).expect("set mtime");
+    }
+
+    fn mtime(path: &Path) -> i64 {
+        fs::metadata(path).expect("metadata").mtime()
+    }
+
+    fn said(out: &Output) -> String {
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+
+    #[test]
+    fn workspace_pack_unpack_round_trip_and_manifest_fallback() {
+        let ws = Ws::new("workspace-round-trip");
+        for profile in ["ci", TRIPLE_PROFILE] {
+            ws.unit(profile, "demo-core", H, "lib-demo_core");
+            ws.unit(profile, "demo", H, "bin-demo");
+            ws.unit(profile, "demo", G, "test-integration-test-e2e");
+            ws.unit(profile, "rand", H, "lib-rand");
+            ws.unit(profile, "demo-corex", H, "lib-demo_corex");
+            let prefix = format!("target/{profile}/build");
+            write_at(&ws.repo, &format!("{prefix}/demo-core/{H}/out/libdemo_core-{H}.rlib"), "rlib");
+            write_at(&ws.repo, &format!("{prefix}/demo/{G}/out/e2e-{G}"), "e2e");
+            write_at(&ws.repo, &format!("{prefix}/rand/{H}/out/librand-{H}.rlib"), "rand");
+        }
+        let artifact = ws.repo.join(format!("target/ci/build/demo-core/{H}/out/libdemo_core-{H}.rlib"));
+        set_time(&artifact, SystemTime::UNIX_EPOCH + Duration::new(ARTIFACT_SECS as u64, 678_000_000));
+
+        let entry = ws.job.dir.join("entry");
+        let out = ws.workspace(&["pack", entry.to_str().expect("UTF-8")]);
+        assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+        assert!(said(&out).contains("packed") && said(&out).contains("bytes"), "{}", said(&out));
+        let listed = Command::new("tar").arg("-tf").arg(entry.join("ws.tar")).output().expect("tar -tf");
+        assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+        let names: Vec<String> = String::from_utf8(listed.stdout)
+            .expect("UTF-8")
+            .lines()
+            .map(|name| name.strip_suffix('/').unwrap_or(name).strip_prefix("./").unwrap_or(name).to_owned())
+            .collect();
+        for want in [
+            format!("ci/build/demo-core/{H}/out/libdemo_core-{H}.rlib"),
+            format!("ci/build/demo-core/{H}/fingerprint/lib-demo_core"),
+            format!("ci/build/demo/{H}/fingerprint/bin-demo"),
+            format!("ci/build/demo/{G}/out/e2e-{G}"),
+            format!("{TRIPLE_PROFILE}/build/demo/{G}/out/e2e-{G}"),
+        ] {
+            assert!(names.contains(&want), "{want} is not in {names:?}");
+        }
+        assert!(!names.iter().any(|name| name.contains("rand") || name.contains("demo-corex")), "{names:?}");
+        let files = fs::read_to_string(entry.join("files")).expect("files");
+        assert!(!files.is_empty() && files.contains("\tsrc/a.rs"), "{files}");
+
+        let out = ws.workspace(&["unpack", ws.job.dir.join("none").to_str().expect("UTF-8")]);
+        assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+        assert!(said(&out).contains("no entry; the workspace builds in full"), "{}", said(&out));
+
+        // A later checkout: b.rs changed and committed, c.rs edited in the worktree, d.rs new.
+        write_at(&ws.repo, "src/b.rs", "b2\n");
+        write_at(&ws.repo, "src/d.rs", "d\n");
+        let two = ws.commit("two");
+        write_at(&ws.repo, "src/c.rs", "c2\n");
+        drop(fs::remove_dir_all(ws.repo.join("target")));
+        ws.touch_tracked();
+        let out = ws.workspace(&["unpack", entry.to_str().expect("UTF-8")]);
+        assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+        assert!(said(&out).contains("restored; 3 tracked files differ"), "{}", said(&out));
+        let meta = fs::metadata(&artifact).expect("the artifact");
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (ARTIFACT_SECS, 678_000_000), "the sub-second mtime");
+        assert_eq!(mtime(&ws.repo.join("src/a.rs")), OLD);
+        assert_eq!(mtime(&ws.repo.join("Cargo.toml")), OLD);
+        for path in ["src/b.rs", "src/c.rs", "src/d.rs"] {
+            assert!(mtime(&ws.repo.join(path)) > OLD, "{path} was dated old though it changed");
+        }
+
+        // A manifest, the lockfile, .cargo/ or the toolchain changed: nothing extracted, nothing dated.
+        for file in ["Cargo.toml", "crates/x/Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml"] {
+            ws.git(&["checkout", "-q", "-f", "--detach", &two]);
+            let path = ws.repo.join(file);
+            let old_text = fs::read_to_string(&path).unwrap_or_default();
+            write_at(&ws.repo, file, &format!("{old_text}changed\n"));
+            ws.commit(&format!("change {file}"));
+            drop(fs::remove_dir_all(ws.repo.join("target")));
+            ws.touch_tracked();
+            let out = ws.workspace(&["unpack", entry.to_str().expect("UTF-8")]);
+            assert_eq!(out.status.code(), Some(0), "{file}: {}", said(&out));
+            assert!(said(&out).contains("builds in full"), "{file}: {}", said(&out));
+            assert!(!ws.repo.join("target").exists(), "{file}: extracted");
+            assert!(mtime(&ws.repo.join("src/a.rs")) > OLD, "{file}: dated files");
+        }
+
+        // No artifacts at all fails.
+        let empty = Ws::new("workspace-pack-empty");
+        let nowhere = empty.job.dir.join("none");
+        let out = empty.workspace(&["pack", nowhere.to_str().expect("UTF-8")]);
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+        assert!(said(&out).contains("no workspace artifacts"), "{}", said(&out));
+        assert!(!nowhere.join("ws.tar").exists());
+    }
+
+    fn collect_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).expect("read").flatten() {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                collect_files(&path, root, out);
+            } else {
+                out.push(path.strip_prefix(root).expect("under the repo").display().to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_trim_keeps_only_dependencies() {
+        let ws = Ws::new("workspace-trim");
+        for profile in ["ci", TRIPLE_PROFILE] {
+            ws.unit(profile, "demo", H, "bin-demo");
+            ws.unit(profile, "rand", H, "lib-rand");
+            let prefix = format!("target/{profile}");
+            write_at(&ws.repo, &format!("{prefix}/build/demo/{H}/out/demo-{H}"), "x");
+            write_at(&ws.repo, &format!("{prefix}/build/rand/{H}/out/gen.rs"), "x");
+            write_at(&ws.repo, &format!("{prefix}/demo"), "x");
+            write_at(&ws.repo, &format!("{prefix}/.cargo-lock"), "x");
+            fs::create_dir_all(ws.repo.join(format!("{prefix}/examples")))
+                .and_then(|()| fs::create_dir_all(ws.repo.join(format!("{prefix}/incremental/demo-1"))))
+                .expect("mkdir");
+        }
+        fs::create_dir_all(ws.repo.join("target/tmp"))
+            .and_then(|()| fs::create_dir_all(ws.repo.join("target/doc/demo")))
+            .and_then(|()| fs::create_dir_all(ws.repo.join("target/nextest/ci")))
+            .expect("mkdir");
+        symlink("/", ws.repo.join("target/tmp/out")).expect("symlink");
+        for path in ["target/CACHEDIR.TAG", "target/.rustc_info.json", "target/nextest/ci/junit.xml"] {
+            write_at(&ws.repo, path, "x");
+        }
+
+        let out = ws.workspace(&["trim"]);
+        assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+        assert!(said(&out).contains("workspace-cache: trimmed target to "), "{}", said(&out));
+        let mut left = Vec::new();
+        collect_files(&ws.repo.join("target"), &ws.repo, &mut left);
+        left.sort();
+        let mut want = vec!["target/.rustc_info.json".to_owned(), "target/CACHEDIR.TAG".to_owned()];
+        for profile in ["ci", TRIPLE_PROFILE] {
+            want.push(format!("target/{profile}/build/rand/{H}/fingerprint/lib-rand"));
+            want.push(format!("target/{profile}/build/rand/{H}/out/gen.rs"));
+        }
+        want.sort();
+        assert_eq!(left, want);
+        for gone in ["target/doc", "target/nextest", "target/ci/examples", "target/ci/build/demo", "target/tmp/out"] {
+            assert!(fs::symlink_metadata(ws.repo.join(gone)).is_err(), "{gone} is left");
+        }
+    }
+
+    #[test]
+    fn workspace_trim_with_broken_cargo_is_intact_and_usage_is_2() {
+        let ws = Ws::new("workspace-trim-broken");
+        ws.unit("ci", "demo", H, "bin-demo");
+        ws.unit("ci", "rand", H, "lib-rand");
+        ws.job.program("cargo", "exit 1");
+        let out = ws.workspace(&["trim"]);
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+        assert!(said(&out).contains("cargo metadata"), "{}", said(&out));
+        for kept in [format!("target/ci/build/demo/{H}/fingerprint/bin-demo"), format!("target/ci/build/rand/{H}/fingerprint/lib-rand")] {
+            assert!(ws.repo.join(&kept).is_file(), "{kept} was deleted");
+        }
+
+        ws.job.program("cargo", CARGO_OK);
+        drop(fs::remove_dir_all(ws.repo.join("target")));
+        assert_eq!(ws.workspace(&["trim"]).status.code(), Some(0), "trim without a target");
+
+        assert_eq!(ws.workspace(&["trim", "x"]).status.code(), Some(2), "trim took a directory");
+        assert_eq!(ws.workspace(&["bogus", "x"]).status.code(), Some(2), "a bad mode was accepted");
+        assert_eq!(ws.workspace(&["pack"]).status.code(), Some(2), "pack took no directory");
+        assert_eq!(ws.workspace(&["unpack"]).status.code(), Some(2), "unpack took no directory");
+        let out = ws
+            .job
+            .command(&["--tools-file", "tools.json", "--tool", "repo-rules", "workspace-cache", "trim"])
+            .current_dir(&ws.repo)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ci-setup");
+        assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+        assert!(said(&out).contains("--tool"), "{}", said(&out));
+    }
+}
+
 #[test]
 fn license_is_one_choice_everywhere() {
     let root = env!("CARGO_MANIFEST_DIR");
