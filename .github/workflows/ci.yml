@@ -109,25 +109,21 @@ jobs:
       # Nothing here compiles, so the runner's own Rust does: the pinned one takes 8 s to install.
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The released action, not this PR's (try.yml tests that): the gate must not depend on the code it checks.
+      - uses: tinkworks/ci-setup@96630f5243da7eb4bdb554306fd09ac221162113 # v0.3.5
         with:
-          persist-credentials: false
-          ref: ${{ inputs.ref }}
+          sha: ${{ inputs.ref }}
           fetch-depth: 2 # lock-rules compares a pull request's merge commit with its base
+          skip: toolchain deps
+          tools: lock-rules repo-rules
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
-      - name: Install actionlint, lock-rules and repo-rules
+      - name: Install actionlint
         run: |
-          while read -r tool sha256 release; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tool.tar.gz" "https://github.com/$release"
-            echo "$sha256  $RUNNER_TEMP/$tool.tar.gz" | sha256sum --check --quiet
-            tar -xzf "$RUNNER_TEMP/$tool.tar.gz" -C "$HOME/.cargo/bin" "$tool"
-          done <<'EOF'
-          actionlint 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          lock-rules 59bcd9147d656b94e4901a709a0b7e7246ac399e77606f86e5bb72d46e6f615e tinkworks/lock-rules/releases/download/v0.4.0/lock-rules-x86_64-unknown-linux-musl-v0.4.0.tar.gz
-          repo-rules 42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475 tinkworks/repo-rules/releases/download/v0.2.0/repo-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
-          EOF
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$HOME/.cargo/bin" actionlint
       - run: repo-rules check
       - run: cargo deny --locked check
       # Shows the change, and fails on a changed checksum, which cargo-deny doesn't look for. Duplicates and sources
