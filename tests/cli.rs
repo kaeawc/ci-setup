@@ -1693,6 +1693,16 @@ mod prune {
     }
 
     #[test]
+    fn caches_read_the_token_from_gh_token_when_github_token_is_unset() {
+        let job = caches_job("caches-gh-token", budget_rows());
+        let mut command = job.command(&["prune", "--caches", "--stale"]);
+        command.env_remove("GITHUB_TOKEN").env("GH_TOKEN", TOKEN);
+        let out = command.stdin(Stdio::null()).output().expect("run ci-setup");
+        assert_eq!(out.status.code(), Some(0), "{}", caches_said(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "11");
+    }
+
+    #[test]
     fn caches_bad_combinations_are_usage_errors_and_delete_nothing() {
         let job = caches_job("caches-refuse", workspace_rows());
         let file = job.dir.join("m.json");
@@ -2392,6 +2402,39 @@ mod host {
         // Jobs are computed whether the mode is on or off.
         let out = host_run(&target, &[], &["host", "cargo-config"]);
         assert_eq!(host_stdout(&out), "[build]\nincremental = false\njobs = 4\n[profile.dev]\ndebug = 0\n");
+    }
+
+    #[test]
+    fn host_prefix_renames_every_environment_variable() {
+        let target = host_target("prefix");
+        let roomy_tot = [("TOT_LOW_DISK_FREE_KB", gib(9)), ("TOT_LOW_DISK_MEM_KB", gib(16)), ("TOT_LOW_DISK_NPROC", "4".to_owned())];
+        // The RB_ defaults from host_command are roomy; under TOT_ only the TOT_ names are read.
+        let out = host_run(&target, &roomy_tot, &["host", "--prefix", "TOT_", "status"]);
+        assert_eq!(out.status.code(), Some(0), "{}", host_stderr(&out));
+        let text = host_stdout(&out);
+        assert_eq!(text.lines().next(), Some("low-disk mode: on (9.0 GB free, under 20)"), "{text}");
+
+        let env = [
+            ("TOT_LOW_DISK", "1".to_owned()),
+            ("TOT_LOW_DISK_FREE_KB", gib(100)),
+            ("TOT_LOW_DISK_MEM_KB", gib(4)),
+            ("TOT_LOW_DISK_NPROC", "4".to_owned()),
+        ];
+        let out = host_run(&target, &env, &["host", "env", "--prefix", "TOT_"]);
+        assert_eq!(out.status.code(), Some(0), "{}", host_stderr(&out));
+        assert_eq!(
+            host_stdout(&out),
+            "export TOT_LOW_DISK=1\nexport CARGO_INCREMENTAL=0\nexport CARGO_PROFILE_DEV_DEBUG=0\nexport CARGO_BUILD_JOBS=2\n"
+        );
+        // Only the prefixed names are read: TOT_LOW_DISK=yes is usage, and RB_ doesn't decide under TOT_.
+        let out = host_run(&target, &[("TOT_LOW_DISK", "yes".to_owned())], &["host", "--prefix", "TOT_", "enabled"]);
+        assert_eq!(out.status.code(), Some(2), "{}", host_stderr(&out));
+        let out = host_run(&target, &roomy_tot, &["host", "--prefix", "TOT_", "enabled"]);
+        assert_eq!(out.status.code(), Some(0), "9 GiB free under 20 turns it on: {}", host_stderr(&out));
+        let out = host_run(&target, &[], &["host", "--prefix", "BAD-", "enabled"]);
+        assert_eq!(out.status.code(), Some(2), "{}", host_stderr(&out));
+        let out = host_run(&target, &[], &["host", "--prefix", "", "enabled"]);
+        assert_eq!(out.status.code(), Some(2), "{}", host_stderr(&out));
     }
 
     #[test]

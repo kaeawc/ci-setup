@@ -24,6 +24,7 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `src/host.rs`: `ci-setup host`: the low-disk/low-memory mode, the port of rust-build's `low-disk.sh`: the mode and
   the build job cap from probed facts (`df`, `/proc/meminfo` or `sysctl`, cgroup limits, the CPU count), and `host prune`'s
   removal of every `incremental/` dir and each known triple's output but the host's, found with `rustc` run from `/`.
+  `--prefix` renames every environment variable the mode reads and exports (`RB_` by default, another repository's own).
 - `src/recover.rs`: `ci-setup recover`: the broken-cache table, the stderr matcher and the run, fix, retry loop, all
   pure; `Real` alone runs the step and removes paths, only inside the target dir and never through a symlink.
 - `src/pin.rs`: `ci-setup pin`: the release run's pinning commit, made with the git data API, and the checks on a

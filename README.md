@@ -156,7 +156,7 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   `--stale` prints the stale ids, one per line, and nothing else. `--delete` deletes the stale ones after the
   report, stops at the first failure (5, saying how many went first), and is 1 only if still over the budget once
   they are gone. It reads `GITHUB_REPOSITORY`, `GITHUB_API_URL` (default `https://api.github.com`) and optionally
-  `GITHUB_TOKEN`, and lists every page before deleting anything. It takes the place of the messages prune and of
+  `GH_TOKEN` or else `GITHUB_TOKEN`, and lists every page before deleting anything. It takes the place of the messages prune and of
   the cap modes: together they are usage errors.
 - Measured on this repository (`cargo test --no-run`, then `codegen-units = 64` under `[profile.dev]` and again, then
   `cargo test --no-run --message-format=json > m.json && ci-setup prune m.json`; x86_64 Linux VM, 4 cores, 2026-12-13):
@@ -188,7 +188,10 @@ Exit codes are the step's own: 0 done, 1 an operational failure, 2 bad usage (in
 ## Small machines: the low-disk mode
 
 `ci-setup host` is the port of rust-build's `scripts/low-disk.sh`, with the same environment names, so a repository
-with its own copy can drop it. The mode is on when `RB_LOW_DISK=1`, off when it is `0`, and otherwise on when the disk
+with its own copy can drop it. `--prefix <PREFIX>` renames every variable the mode reads and exports for a copy whose
+names were changed for its repository (default `RB_`): `ci-setup host --prefix TOT_ env` prints `export TOT_LOW_DISK=1`,
+reads `TOT_LOW_DISK_FREE_GB`, `TOT_MIN_FREE_GB` and the rest, and leaves `RB_*` alone. A prefix is ASCII letters,
+digits or underscores, not empty. The mode is on when `RB_LOW_DISK=1`, off when it is `0`, and otherwise on when the disk
 holding the target dir (`$CARGO_TARGET_DIR`, else `target` against the current directory) has under
 `RB_LOW_DISK_FREE_GB` free (default 20) or the machine — the lower of its RAM (`/proc/meminfo`, or `sysctl` on macOS)
 and its cgroup's memory limit — has under `RB_LOW_DISK_RAM_GB` (default 8).
