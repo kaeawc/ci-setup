@@ -568,7 +568,8 @@ fn a_disk_error_is_its_own() {
 fn bad_usage_touches_nothing() {
     let job = Job::new("usage");
     job.run(&["--sha", "main"]).expect(2, &["\"main\" is not a full commit id"]);
-    job.run(&["--fetch-depth", "0"]).expect(2, &["fetch-depth"]);
+    job.run(&["--fetch-depth=-1"]).expect(2, &["fetch-depth"]);
+    job.run(&["--fetch-depth", "many"]).expect(2, &["fetch-depth"]);
     job.run(&["--deps-path", " \n"]).expect(2, &["no path for deps"]);
     job.run(&["--deps-path", "**/target"]).expect(2, &["**/target"]);
     let without = |name: &str, args: &[&str]| Ran::new(job.command(args).env_remove(name).output().expect("run ci-setup"));
@@ -577,6 +578,56 @@ fn bad_usage_touches_nothing() {
     assert!(!job.workspace.exists());
     // Only the caches need the cache service.
     without("ACTIONS_RUNTIME_TOKEN", &["--skip", "toolchain", "--skip", "deps"]).expect(0, &["ready"]);
+}
+
+/// A job whose repository has three commits, a lightweight tag on the first and an annotated one on the second.
+fn tagged(name: &str) -> (Job, String) {
+    let job = Job::new(name);
+    let repo = job.dir.join("server/owner/app");
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"];
+        let out = Command::new("git").args(who).args(args).current_dir(&repo).output().expect("run git");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("UTF-8").trim().to_owned()
+    };
+    git(&["tag", "v1"]);
+    job.commit("two", "2");
+    git(&["tag", "--annotate", "--message=v2", "v2"]);
+    let head = job.commit("three", "3");
+    (job, head)
+}
+
+/// What git says in the job's workspace.
+fn in_workspace(job: &Job, args: &[&str]) -> String {
+    let out = Command::new("git").args(args).current_dir(&job.workspace).output().expect("run git");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8").trim().to_owned()
+}
+
+#[test]
+fn a_fetch_depth_of_zero_gets_all_history_and_every_tag() {
+    let skip = ["--skip", "toolchain", "--skip", "deps"];
+    let (job, head) = tagged("depth0");
+    job.run(&[&skip[..], &["--fetch-depth", "0", "--sha", &head]].concat()).expect(0, &["ready"]);
+    assert_eq!(in_workspace(&job, &["rev-list", "--count", "HEAD"]), "3");
+    assert_eq!(in_workspace(&job, &["rev-parse", "--is-shallow-repository"]), "false");
+    assert_eq!(in_workspace(&job, &["tag", "--list"]), "v1\nv2");
+    assert_eq!(in_workspace(&job, &["rev-parse", "HEAD"]), head);
+
+    // The action's own input, a string.
+    let (job, head) = tagged("depth0-action");
+    job.action(None, &[("skip", "toolchain deps"), ("fetch-depth", "0"), ("sha", &head)]).expect(0, &["ready"]);
+    assert_eq!(in_workspace(&job, &["rev-list", "--count", "HEAD"]), "3");
+    assert_eq!(in_workspace(&job, &["tag", "--list"]), "v1\nv2");
+}
+
+#[test]
+fn a_fetch_depth_of_one_is_shallow_without_tags() {
+    let (job, head) = tagged("depth1");
+    job.run(&["--skip", "toolchain", "--skip", "deps", "--fetch-depth", "1", "--sha", &head]).expect(0, &["ready"]);
+    assert_eq!(in_workspace(&job, &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(in_workspace(&job, &["rev-parse", "--is-shallow-repository"]), "true");
+    assert_eq!(in_workspace(&job, &["tag", "--list"]), "");
 }
 
 #[test]

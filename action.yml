@@ -7,7 +7,7 @@ inputs:
   sha:
     description: The full commit id to check out. Empty means the run's.
   fetch-depth:
-    description: How many commits of history to fetch.
+    description: How many commits of history to fetch. 0 means all history and every tag, as for actions/checkout.
     default: "1"
   skip:
     description: Parts to leave out, `toolchain` and `deps`.
