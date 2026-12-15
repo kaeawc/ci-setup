@@ -169,10 +169,12 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
 commit, so a job that restores the dependencies — saved once per `Cargo.lock` — does not rebuild every member
 even when it changed one. It replaces rust-build's `scripts/ci/workspace-cache.sh`.
 
-- `workspace-cache pack <dir>` stores, in `<dir>/ws.tar`, each member's unit directories (`build/<package>/<16 hex>/`)
-  from every profile directory (`target/<profile>/` and `target/<triple>/<profile>/`), with sub-second mtimes in
-  pax headers, and writes the index's file list, less the worktree's edited files, to `<dir>/files`. No artifacts
-  is exit 1. A member is named exactly, as `cargo metadata --no-deps` names it.
+- `workspace-cache pack <dir>` stores, in `<dir>/ws.tar`, each member's artifacts from every profile directory
+  (`target/<profile>/` and `target/<triple>/<profile>/`), in both cargo layouts: up to 1.99
+  `.fingerprint/<name>-<16 hex>`, `build/<name>-<16 hex>` and `deps/(lib)?<name>-<16 hex>[.ext]`, and from 1.100
+  `build/<package>/<16 hex>/`. Entries carry sub-second mtimes in pax headers; the index's file list, less the
+  worktree's edited files, goes to `<dir>/files`. No artifacts is exit 1. A member is named exactly, as
+  `cargo metadata --no-deps` names it.
 - `workspace-cache unpack <dir>` extracts the entry into the target dir (`$CARGO_TARGET_DIR`, else `target`) and
   dates each tracked file whose content is the entry's to 2000-01-01, leaving changed and new files at the
   checkout's time, so cargo rebuilds only what they feed. A symlinked tracked file is not dated: its own times

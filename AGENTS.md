@@ -33,7 +33,8 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   the system's `tar` and moved in place under its name. A tool's failure is never only a warning.
 - `src/workspace.rs`: `ci-setup workspace-cache`: the workspace members' build artifacts packed per main commit
   (`pack`/`unpack` a directory holding `ws.tar` and the checkout's `files` list, `trim` before the dependencies
-  are saved), the port of rust-build's `workspace-cache.sh`. Exits 0, 1 or 2 of its own.
+  are saved), in both cargo layouts (up to 1.99 `.fingerprint/`/`build/`/`deps/` entries and 1.100
+  `build/<package>/<16 hex>/`), the port of the copies in rust-build, tot, erk and reseetz. Exits 0, 1 or 2 of its own.
 - `src/failure.rs`: the exit codes.
 - `src/say.rs`: all that is printed. It breaks the commands the runner would obey, so nothing prints past it.
 - `src/main.rs`: options, the runner's environment, the parts side by side, rustup after a miss, outputs.
