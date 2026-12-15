@@ -163,6 +163,28 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   `target` was 220 MB, then 393 MB, then 275 MB, of which `incremental`, which `prune` leaves, is 90 MB. The next build
   compiled nothing.
 
+## Small machines: the low-disk mode
+
+`ci-setup host` is the port of rust-build's `scripts/low-disk.sh`, with the same environment names, so a repository
+with its own copy can drop it. The mode is on when `RB_LOW_DISK=1`, off when it is `0`, and otherwise on when the disk
+holding the target dir (`$CARGO_TARGET_DIR`, else `target` against the current directory) has under
+`RB_LOW_DISK_FREE_GB` free (default 20) or the machine — the lower of its RAM (`/proc/meminfo`, or `sysctl` on macOS)
+and its cgroup's memory limit — has under `RB_LOW_DISK_RAM_GB` (default 8).
+
+- `host status` prints the mode and why, the free disk, the RAM and CPU count, and the build job cap when on.
+  `host enabled` exits 0 when on, 1 when off, and prints nothing.
+- `host env` prints the exports for the mode: `RB_LOW_DISK=1`, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0` and
+  `CARGO_BUILD_JOBS`, or just `RB_LOW_DISK=0` when off. `host cargo-config` prints the same as a cargo config block,
+  with the job cap either way. The cap is one job per 1.5 GiB of RAM, at least 1 and at most the CPU count;
+  `CARGO_BUILD_JOBS` wins.
+- `host preflight [GB]` exits 1, naming what is free and what is needed, when the free disk is under `GB`, else
+  `$RB_MIN_FREE_GB`, else 3 GiB in the mode and 6 outside it. A number that is not 1 to 15 digits is usage (2), as
+  are the other `RB_LOW_DISK_*` numbers.
+- `host prune` removes every profile's `incremental/` dir and each known target triple's output but the host's,
+  asking `rustc` (run from `/`) for the host and the triple list; when `rustc` cannot be run or understood it exits 1
+  and removes nothing. It is unconditional, unlike [`prune --cap`](#trimming-target-before-the-save): a migration
+  from `low-disk.sh prune` to `--cap` changes what is kept, so it is not a drop-in.
+
 ## Retrying a broken cache once
 
 An odd build failure is often a broken `target`, not broken code, and `cargo clean` pays a whole cold build to fix it.
@@ -267,6 +289,8 @@ arguments, so a later step that pushes needs its own.
 | 11 | A sibling tool could not be downloaded, its SHA-256 is not the pinned one, or `tar` could not unpack it |
 
 `ci-setup recover` exits with its command's status instead: [retrying a broken cache once](#retrying-a-broken-cache-once).
+`ci-setup host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when
+`rustc` cannot be run: [the low-disk mode](#small-machines-the-low-disk-mode).
 
 After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With
 `cache-failure: warn`, 5, 6 and 7 are a warning and 0; 11 never is. The binary on its own fails unless it gets `--cache-failure warn`.

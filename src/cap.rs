@@ -271,7 +271,7 @@ fn anything_newer(path: &Path, at: SystemTime) -> bool {
 }
 
 /// Whether a path is strictly inside the target dir, with no `..` in it: the only paths removed.
-fn strictly_inside(target: &Path, path: &Path) -> bool {
+pub(crate) fn strictly_inside(target: &Path, path: &Path) -> bool {
     path != target && path.starts_with(target) && !path.components().any(|component| matches!(component, Component::ParentDir))
 }
 

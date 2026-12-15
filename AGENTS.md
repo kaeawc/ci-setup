@@ -21,6 +21,9 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   (untouched `incremental/` dirs, all of `incremental/`, triples the job didn't build, then emptying), the port of rust-build's `target-cap.sh`.
 - `src/caches.rs`: `prune --caches`: the Actions caches against a budget: each key grouped without its hashes (per ref),
   the superseded copies (the newest of a group stays) and the report. No I/O: `github.rs` lists and deletes the entries.
+- `src/host.rs`: `ci-setup host`: the low-disk/low-memory mode, the port of rust-build's `low-disk.sh`: the mode and
+  the build job cap from probed facts (`df`, `/proc/meminfo` or `sysctl`, cgroup limits, the CPU count), and `host prune`'s
+  removal of every `incremental/` dir and each known triple's output but the host's, found with `rustc` run from `/`.
 - `src/recover.rs`: `ci-setup recover`: the broken-cache table, the stderr matcher and the run, fix, retry loop, all
   pure; `Real` alone runs the step and removes paths, only inside the target dir and never through a symlink.
 - `src/tools.rs`: `--tool`: a sibling tool that `tools.json` pins, downloaded, checked against its SHA-256, unpacked by
