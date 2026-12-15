@@ -2580,7 +2580,7 @@ mod workspace {
     /// 2026-01-02 03:04:05.678 UTC.
     const ARTIFACT_SECS: i64 = 1_767_323_045;
     const OLD: i64 = 946_684_800;
-    const CARGO_OK: &str = "[ \"$1\" = metadata ] || exit 1; echo '{\"packages\":[{\"name\":\"demo-core\"},{\"name\":\"demo\"}]}'";
+    const CARGO_OK: &str = "[ \"$1\" = metadata ] || exit 1; echo '{\"packages\":[{\"name\":\"demo-core\",\"targets\":[{\"name\":\"demo_core\"}]},{\"name\":\"demo\",\"targets\":[{\"name\":\"demo\"},{\"name\":\"e2e\"}]}]}'";
 
     struct Ws {
         job: Job,
@@ -2753,6 +2753,127 @@ mod workspace {
         assert_eq!(out.status.code(), Some(1), "{}", said(&out));
         assert!(said(&out).contains("no workspace artifacts"), "{}", said(&out));
         assert!(!nowhere.join("ws.tar").exists());
+    }
+
+    /// Cargo up to 1.99 lays members out as `.fingerprint/<name>-<hash>`, `build/<name>-<hash>`
+    /// and `deps/(lib)?<name>-<hash>[.ext]`, not under `build/<package>/<hash>/`; tot, erk and
+    /// reseetz pin 1.99.1 and still use those copies.
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "the 1.99 fixture and its pack, unpack and trim assertions read together")]
+    fn workspace_cargo_1_99_layout_packs_and_trims_members_only() {
+        let ws = Ws::new("workspace-1-99");
+        for profile in ["ci", TRIPLE_PROFILE] {
+            let base = ws.repo.join("target").join(profile);
+            for dir in [
+                format!(".fingerprint/demo-core-{H}"),
+                format!(".fingerprint/demo-{H}"),
+                format!(".fingerprint/rand-{H}"),
+                format!("build/demo-core-{H}"),
+            ] {
+                fs::create_dir_all(base.join(dir)).expect("mkdir");
+            }
+            for file in [
+                format!(".fingerprint/demo-core-{H}/lib-demo_core"),
+                format!(".fingerprint/rand-{H}/lib-rand"),
+                format!("deps/libdemo_core-{H}.rlib"),
+                format!("deps/libdemo_core-{H}.rmeta"),
+                format!("deps/demo_core-{H}.d"),
+                format!("deps/demo-{H}"),
+                format!("deps/e2e-{H}"),
+                format!("deps/librand-{H}.rlib"),
+                format!("deps/demo_corex-{H}"),
+            ] {
+                write_at(&ws.repo, &format!("target/{profile}/{file}"), "x");
+            }
+        }
+        let artifact = ws.repo.join(format!("target/ci/deps/libdemo_core-{H}.rlib"));
+        set_time(&artifact, SystemTime::UNIX_EPOCH + Duration::new(ARTIFACT_SECS as u64, 678_000_000));
+
+        let entry = ws.job.dir.join("entry-1-99");
+        let out = ws.workspace(&["pack", entry.to_str().expect("UTF-8")]);
+        assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+        let listed = Command::new("tar").arg("-tf").arg(entry.join("ws.tar")).output().expect("tar -tf");
+        assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+        let names: Vec<String> = String::from_utf8(listed.stdout)
+            .expect("UTF-8")
+            .lines()
+            .map(|name| name.strip_suffix('/').unwrap_or(name).strip_prefix("./").unwrap_or(name).to_owned())
+            .collect();
+        for want in [
+            format!("ci/deps/libdemo_core-{H}.rlib"),
+            format!("ci/deps/demo_core-{H}.d"),
+            format!("ci/deps/demo-{H}"),
+            format!("ci/deps/e2e-{H}"),
+            format!("ci/.fingerprint/demo-core-{H}/lib-demo_core"),
+            format!("ci/build/demo-core-{H}"),
+            format!("{TRIPLE_PROFILE}/deps/demo-{H}"),
+        ] {
+            assert!(names.contains(&want), "{want} is not in {names:?}");
+        }
+        assert!(!names.iter().any(|name| name.contains("rand") || name.contains("demo_corex")), "{names:?}");
+
+        // Unpack restores it, with the sub-second mtime.
+        drop(fs::remove_dir_all(ws.repo.join("target")));
+        ws.touch_tracked();
+        let out = ws.workspace(&["unpack", entry.to_str().expect("UTF-8")]);
+        assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+        let meta = fs::metadata(&artifact).expect("the artifact");
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (ARTIFACT_SECS, 678_000_000), "the sub-second mtime");
+        assert_eq!(mtime(&ws.repo.join("src/a.rs")), OLD);
+
+        // Trim keeps the dependencies' old-layout artifacts and drops the members' and the rest.
+        drop(fs::remove_dir_all(ws.repo.join("target")));
+        for profile in ["ci", TRIPLE_PROFILE] {
+            let base = ws.repo.join("target").join(profile);
+            for dir in [
+                format!(".fingerprint/demo-{H}"),
+                format!(".fingerprint/rand-{H}"),
+                format!("build/rand-{H}/out"),
+                "deps".to_owned(),
+                "examples".to_owned(),
+            ] {
+                fs::create_dir_all(base.join(dir)).expect("mkdir");
+            }
+            for file in [
+                format!(".fingerprint/rand-{H}/lib-rand"),
+                format!("build/rand-{H}/out/gen.rs"),
+                format!("deps/librand-{H}.rlib"),
+                format!("deps/demo-{H}"),
+                "demo".to_owned(),
+            ] {
+                write_at(&ws.repo, &format!("target/{profile}/{file}"), "x");
+            }
+        }
+        for dir in ["target/tmp", "target/doc/demo", "target/nextest/ci"] {
+            fs::create_dir_all(ws.repo.join(dir)).expect("mkdir");
+        }
+        symlink("/", ws.repo.join("target/tmp/out")).expect("symlink");
+        for path in ["target/CACHEDIR.TAG", "target/.rustc_info.json", "target/nextest/ci/junit.xml"] {
+            write_at(&ws.repo, path, "x");
+        }
+        let out = ws.workspace(&["trim"]);
+        assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+        let mut left = Vec::new();
+        collect_files(&ws.repo.join("target"), &ws.repo, &mut left);
+        left.sort();
+        let mut want = vec!["target/.rustc_info.json".to_owned(), "target/CACHEDIR.TAG".to_owned()];
+        for profile in ["ci", TRIPLE_PROFILE] {
+            want.push(format!("target/{profile}/.fingerprint/rand-{H}/lib-rand"));
+            want.push(format!("target/{profile}/build/rand-{H}/out/gen.rs"));
+            want.push(format!("target/{profile}/deps/librand-{H}.rlib"));
+        }
+        want.sort();
+        assert_eq!(left, want);
+        for gone in [
+            "target/doc",
+            "target/nextest",
+            "target/ci/examples",
+            "target/ci/demo",
+            "target/tmp/out",
+            &format!("target/ci/.fingerprint/demo-{H}"),
+        ] {
+            assert!(fs::symlink_metadata(ws.repo.join(gone)).is_err(), "{gone} is left");
+        }
     }
 
     fn collect_files(dir: &Path, root: &Path, out: &mut Vec<String>) {

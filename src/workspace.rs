@@ -2,14 +2,16 @@
 //! cached per main commit, the port of rust-build's `workspace-cache.sh`.
 //!
 //! The dependencies' entry is saved once per `Cargo.lock`, so a job that restores only that would
-//! rebuild every workspace crate even when it changed one. `pack` keeps the members' artifacts of
-//! cargo 1.100's layout (`<profile>/build/<package>/<16 hex>/`, a profile being the one or two
-//! segments before `build/`) from every profile directory, with the checkout's file list. `unpack`
-//! extracts them and dates each tracked file whose content is the one the entry was built from to
-//! 2000-01-01, leaving changed and new files at the checkout's time, so cargo rebuilds only what
-//! they feed; a changed manifest, lockfile, `.cargo/` or toolchain extracts and dates nothing.
-//! `trim` removes the members' artifacts and everything else cargo's dependencies are not, so the
-//! dependencies' entry is saved clean.
+//! rebuild every workspace crate even when it changed one. `pack` keeps the members' artifacts in
+//! both cargo layouts, read from the directory rather than cargo's version: up to 1.99
+//! `<profile>/.fingerprint/<name>-<hash>`, `<profile>/build/<name>-<hash>` and
+//! `<profile>/deps/(lib)?<name>-<hash>[.ext]`; from 1.100 `<profile>/build/<package>/<16 hex>/`
+//! (a profile is `<profile>` or `<triple>/<profile>`) from every profile directory, with the
+//! checkout's file list. `unpack` extracts them and dates each tracked file whose content is the
+//! one the entry was built from to 2000-01-01, leaving changed and new files at the checkout's
+//! time, so cargo rebuilds only what they feed; a changed manifest, lockfile, `.cargo/` or
+//! toolchain extracts and dates nothing. `trim` removes the members' artifacts and everything else
+//! cargo's dependencies are not, so the dependencies' entry is saved clean.
 //!
 //! Exit codes are this step's own, as `recover`'s are its command's: 0 is done (including no entry
 //! to unpack, a manifest fallback and no target dir to trim), 1 is an operational failure (no
@@ -79,7 +81,7 @@ fn real_dirs(dir: &Path) -> Vec<PathBuf> {
 
 /// Whether a profile dir holds a unit of cargo 1.100's layout:
 /// `build/<package>/<16 hex>/fingerprint`, a real directory, as the script's `find` required.
-fn is_profile(profile: &Path) -> bool {
+fn is_new_profile(profile: &Path) -> bool {
     real_dirs(&profile.join("build")).iter().any(|package| {
         real_dirs(package)
             .iter()
@@ -87,8 +89,15 @@ fn is_profile(profile: &Path) -> bool {
     })
 }
 
+/// Whether a profile dir is one of cargo up to 1.99's layout, marked by a `.fingerprint` directory
+/// in it, as the script's `find . -name .fingerprint` required.
+fn is_old_profile(profile: &Path) -> bool {
+    is_real_dir(&profile.join(".fingerprint"))
+}
+
 /// The profile dirs under the target, relative to it: `<profile>` and `<triple>/<profile>`, found
-/// by a fingerprint at `build/<package>/<16 hex>/fingerprint`, never descending a symlinked dir.
+/// by a `.fingerprint` dir or a fingerprint at `build/<package>/<16 hex>/fingerprint`, never
+/// descending a symlinked dir.
 fn profiles(target: &Path) -> Vec<PathBuf> {
     let mut found = BTreeSet::new();
     for level1 in real_dirs(target) {
@@ -102,7 +111,8 @@ fn profiles(target: &Path) -> Vec<PathBuf> {
             }
         }
         for rel in candidates {
-            if is_profile(&target.join(&rel)) {
+            let profile = target.join(&rel);
+            if is_old_profile(&profile) || is_new_profile(&profile) {
                 found.insert(rel);
             }
         }
@@ -110,10 +120,17 @@ fn profiles(target: &Path) -> Vec<PathBuf> {
     found.into_iter().collect()
 }
 
-/// The workspace members' names, from `cargo metadata --no-deps`, sorted and deduplicated. A
-/// cargo that is missing, fails or answers no JSON is an error, found before anything is deleted
-/// or packed.
-fn member_names() -> Result<BTreeSet<String>, String> {
+/// The workspace members' names, from `cargo metadata --no-deps`, sorted and deduplicated:
+/// `packages` for cargo 1.100's `build/<package>/<hash>` directories, and `old` for the names cargo
+/// up to 1.99 puts before the hash in `.fingerprint/`, `build/` and `deps/` (package names,
+/// package names with underscores, and target names with underscores). A cargo that is missing,
+/// fails or answers no JSON is an error, found before anything is deleted or packed.
+struct Members {
+    packages: BTreeSet<String>,
+    old: BTreeSet<String>,
+}
+
+fn member_names() -> Result<Members, String> {
     let mut cargo = Command::new("cargo");
     cargo.args(["metadata", "--no-deps", "--format-version", "1", "--offline"]).stdin(Stdio::null());
     let out = cargo.output().map_err(|e| format!("cargo metadata: {e}"))?;
@@ -122,24 +139,67 @@ fn member_names() -> Result<BTreeSet<String>, String> {
     }
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
     let packages = value.get("packages").and_then(serde_json::Value::as_array).ok_or("cargo metadata: no packages")?;
-    Ok(packages.iter().filter_map(|package| package.get("name")).filter_map(serde_json::Value::as_str).map(ToOwned::to_owned).collect())
+    let mut members = Members { packages: BTreeSet::new(), old: BTreeSet::new() };
+    for package in packages {
+        if let Some(name) = package.get("name").and_then(serde_json::Value::as_str) {
+            members.packages.insert(name.to_owned());
+            members.old.insert(name.to_owned());
+            members.old.insert(name.replace('-', "_"));
+        }
+        if let Some(targets) = package.get("targets").and_then(serde_json::Value::as_array) {
+            for target in targets {
+                if let Some(name) = target.get("name").and_then(serde_json::Value::as_str) {
+                    members.old.insert(name.replace('-', "_"));
+                }
+            }
+        }
+    }
+    Ok(members)
 }
 
-/// The members' unit directories, relative to the target: in each profile, `build/<name>/<16 hex>`
-/// where the name is exactly a member's, so a `demo-corex` is kept out by construction where the
-/// script pasted the names into a regex.
-fn member_units(target: &Path, names: &BTreeSet<String>) -> Vec<PathBuf> {
+/// Whether an entry directly in `.fingerprint/`, `build/` or `deps/` is a member's in cargo up to
+/// 1.99's layout: `<name>-<16 hex>`, with an optional `lib` prefix and one lowercase extension in
+/// `deps/`, the whole name an exact member name so `demo-corex` is kept out by construction.
+fn old_entry(name: &str, names: &Members, deps: bool) -> bool {
+    let stem = if deps {
+        match name.split_once('.') {
+            Some((stem, ext)) if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_lowercase()) => stem,
+            Some(_) => return false,
+            None => name,
+        }
+    } else {
+        if name.contains('.') {
+            return false;
+        }
+        name
+    };
+    let Some((base, hash)) = stem.rsplit_once('-') else { return false };
+    is_hash(hash) && (names.old.contains(base) || (deps && base.strip_prefix("lib").is_some_and(|base| names.old.contains(base))))
+}
+
+/// The members' entries, relative to the target: in each profile, cargo 1.100's
+/// `build/<package>/<16 hex>` directories and cargo up to 1.99's `.fingerprint/<name>-<hash>`,
+/// `build/<name>-<hash>` and `deps/(lib)?<name>-<hash>[.ext]` entries, both named exactly.
+fn member_units(target: &Path, names: &Members) -> Vec<PathBuf> {
     let mut units = BTreeSet::new();
     for profile in profiles(target) {
+        let dir = target.join(&profile);
         let build = profile.join("build");
-        for package in real_dirs(&target.join(&build)) {
+        for package in real_dirs(&dir.join("build")) {
             let Some(name) = package.file_name().and_then(|name| name.to_str()) else { continue };
-            if !names.contains(name) {
+            if !names.packages.contains(name) {
                 continue;
             }
             for unit in real_dirs(&package) {
                 if unit.file_name().is_some_and(|n| n.to_str().is_some_and(is_hash)) {
                     units.insert(build.join(name).join(unit.file_name().expect("a name")));
+                }
+            }
+        }
+        for (sub, deps) in [(".fingerprint", false), ("build", false), ("deps", true)] {
+            for path in entries(&dir.join(sub)) {
+                if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| old_entry(n, names, deps)) {
+                    units.insert(profile.join(sub).join(path.file_name().expect("a name")));
                 }
             }
         }
@@ -545,8 +605,11 @@ fn trim() -> u8 {
         if !is_real_dir(&abs) {
             continue;
         }
+        let old_style = is_old_profile(&abs);
         for child in entries(&abs) {
-            if child.file_name().is_some_and(|name| name == "build") {
+            let keep_child =
+                child.file_name().is_some_and(|name| name == "build" || (old_style && (name == ".fingerprint" || name == "deps")));
+            if keep_child {
                 continue;
             }
             if let Err(e) = remove_path(&child) {
@@ -640,10 +703,55 @@ mod tests {
         fs::write(plain.join("fingerprint"), "x").expect("write");
         fingerprint(&target.join("bad"), "0123456789abcde").expect("mkdir");
         fingerprint(&target.join("bad2"), "0123456789ABCDEF").expect("mkdir");
+        // Cargo up to 1.99's layout: a .fingerprint directory names the profile.
+        fs::create_dir_all(target.join("old/.fingerprint/demo-0123456789abcdef")).expect("mkdir");
+        fs::create_dir_all(target.join("aarch64-apple-darwin/old/.fingerprint/demo-0123456789abcdef")).expect("mkdir");
         // A symlinked dir is never descended into.
         std::os::unix::fs::symlink(target.join("ci"), target.join("linked")).expect("symlink");
-        assert_eq!(profiles(&target), [PathBuf::from("ci"), PathBuf::from("x86_64-pc-windows-msvc/ci")]);
+        assert_eq!(
+            profiles(&target),
+            [
+                PathBuf::from("aarch64-apple-darwin/old"),
+                PathBuf::from("ci"),
+                PathBuf::from("old"),
+                PathBuf::from("x86_64-pc-windows-msvc/ci")
+            ]
+        );
         fs::remove_dir_all(&root).expect("clean up");
+    }
+
+    #[test]
+    fn workspace_old_layout_names_match_exactly() {
+        let names = Members {
+            packages: ["demo-core".to_owned(), "demo".to_owned()].into_iter().collect(),
+            old: ["demo-core", "demo_core", "demo", "e2e"].into_iter().map(str::to_owned).collect(),
+        };
+        let h = "0123456789abcdef";
+        for name in [format!("demo-core-{h}"), format!("demo-{h}"), format!("e2e-{h}")] {
+            assert!(old_entry(&name, &names, false), "{name}");
+        }
+        for name in [
+            format!("libdemo_core-{h}.rlib"),
+            format!("libdemo_core-{h}.rmeta"),
+            format!("demo_core-{h}.d"),
+            format!("demo-{h}"),
+            format!("e2e-{h}"),
+        ] {
+            assert!(old_entry(&name, &names, true), "{name}");
+        }
+        for name in [
+            format!("demo-corex-{h}"),
+            format!("libdemo_core-{h}.tar.gz"),
+            format!("libdemo_core-{h}.RLIB"),
+            h.to_string(),
+            format!("demo-{}", "0123456789ABCDEF"),
+        ] {
+            assert!(!old_entry(&name, &names, true), "{name}");
+        }
+        // `.fingerprint`/`build` entries take no `lib` prefix and no extension.
+        for name in [format!("libdemo_core-{h}"), format!("demo-{h}.d")] {
+            assert!(!old_entry(&name, &names, false), "{name}");
+        }
     }
 
     fn tempdir(name: &str) -> PathBuf {
