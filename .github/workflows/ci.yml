@@ -52,7 +52,7 @@ jobs:
           fetch-tags: true # the released tag's binary.json
       # main's pinned release-plan (its ci/tools.txt, ci/tools.sha256 and scripts/pinned-binary.sh), never the
       # pull request's: the diff it judges can't change the judge. A main without one that has `scope` yet is a
-      # full run. A tool with an action (binary.json and scripts/pin-binary.sh on main) may change binary.json
+      # full run. A tool with an action (binary.json and `ci-setup pin` on main) may change binary.json
       # only to the released tag's copy, the highest vX.Y.Z; any other tool not at all.
       - id: scope
         run: |
@@ -67,7 +67,7 @@ jobs:
           plan=$(PINNED_DIR="$RUNNER_TEMP/tools" bash "$main/scripts/pinned-binary.sh" tinkworks/release-plan)
           "$plan" scope --help >/dev/null 2>&1 || full "main's release-plan has no scope yet (0.4.0 has)"
           args=(scope --base HEAD^1 --head HEAD)
-          if git cat-file -e HEAD^1:binary.json 2>/dev/null && git cat-file -e HEAD^1:scripts/pin-binary.sh 2>/dev/null; then
+          if git cat-file -e HEAD^1:binary.json 2>/dev/null && { git cat-file -e HEAD^1:scripts/pin-binary.sh 2>/dev/null || git cat-file -e HEAD^1:src/pin.rs 2>/dev/null; }; then
             released=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
             if [[ -n "$released" ]]; then args+=(--binary-json "$released:binary.json"); fi
           fi

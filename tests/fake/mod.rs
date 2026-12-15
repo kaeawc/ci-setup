@@ -76,6 +76,19 @@ pub(crate) struct Server {
     pub(crate) cache_deleted: Vec<u64>,
     /// The caches list page that fails, if any.
     pub(crate) cache_fail_page: Option<u64>,
+    /// `pin`'s git-data fixtures: the matching-refs answer, and tag objects, commits, trees and
+    /// `binary.json` contents by the sha or ref asked for. Anything absent is a 404, as GitHub's is.
+    pub(crate) pin_refs: Option<String>,
+    pub(crate) pin_tags: BTreeMap<String, String>,
+    pub(crate) pin_commits: BTreeMap<String, String>,
+    pub(crate) pin_trees: BTreeMap<String, String>,
+    pub(crate) pin_binary: BTreeMap<String, String>,
+    /// The bodies `pin` posted to `git/trees` and to `git/commits`, in the order they came.
+    pub(crate) pin_tree_posts: Vec<Value>,
+    pub(crate) pin_commit_posts: Vec<Value>,
+    /// The shas the posted-to answers name.
+    pub(crate) pin_new_tree: String,
+    pub(crate) pin_new_commit: String,
     served: BTreeMap<String, u32>,
 }
 
@@ -345,7 +358,9 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
             let _ = (&stream).write_all(head.as_bytes());
             return;
         }
-        let (status, reply) = if method == "DELETE" {
+        let (status, reply) = if let Some(pair) = pin_answer(&mut server, asked, method, &body) {
+            pair
+        } else if method == "DELETE" {
             match asked.strip_prefix("actions/caches/").and_then(|id| id.parse::<u64>().ok()) {
                 Some(id) => {
                     server.cache_deleted.push(id);
@@ -410,6 +425,45 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
     let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{range}Connection: close\r\n\r\n", reply.len());
     let mut to = &stream;
     let _ = to.write_all(head.as_bytes()).and_then(|()| to.write_all(&reply[..send]));
+}
+
+/// `pin`'s git-data endpoints, when they answer: the trees and commits it posts (recorded, with the fixed
+/// shas answered), and its fixtures. `None` leaves the request to the file-and-list API below.
+fn pin_answer(server: &mut Server, asked: &str, method: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
+    if method == "POST" {
+        return Some(if asked == "git/trees" {
+            server.pin_tree_posts.push(serde_json::from_slice(body).expect("JSON"));
+            (201, json!({"sha": server.pin_new_tree}).to_string().into_bytes())
+        } else if asked == "git/commits" {
+            server.pin_commit_posts.push(serde_json::from_slice(body).expect("JSON"));
+            (201, json!({"sha": server.pin_new_commit}).to_string().into_bytes())
+        } else {
+            (404, b"{}".to_vec())
+        });
+    }
+    if method != "GET" {
+        return None;
+    }
+    if asked.starts_with("git/matching-refs/tags/") {
+        Some((200, server.pin_refs.clone().unwrap_or_else(|| "[]".to_owned()).into_bytes()))
+    } else if let Some(object) = asked.strip_prefix("git/tags/") {
+        Some(fixture(&server.pin_tags, object))
+    } else if let Some(commit) = asked.strip_prefix("git/commits/") {
+        Some(fixture(&server.pin_commits, commit))
+    } else if let Some(tree) = asked.strip_prefix("git/trees/").map(|t| t.split('?').next().expect("a tree")) {
+        server.pin_trees.contains_key(tree).then(|| fixture(&server.pin_trees, tree))
+    } else if let Some(reference) =
+        asked.strip_prefix("contents/binary.json?ref=").filter(|reference| server.pin_binary.contains_key(*reference))
+    {
+        Some(fixture(&server.pin_binary, reference))
+    } else {
+        None
+    }
+}
+
+/// A `pin` fixture by the sha or ref asked for, or the 404 GitHub gives for one it hasn't.
+fn fixture(fixtures: &BTreeMap<String, String>, asked: &str) -> (u16, Vec<u8>) {
+    fixtures.get(asked).map_or((404, b"{}".to_vec()), |text| (200, text.clone().into_bytes()))
 }
 
 /// A file at a commit, or the list of files there, from the repository itself.

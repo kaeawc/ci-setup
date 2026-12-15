@@ -13,6 +13,7 @@ allow = [
     "ISC",                  # ring, rustls-webpki
     "MIT",
     "Unicode-3.0",
+    "Zlib",                 # foldhash, via indexmap for serde_json's preserve_order
 ]
 unused-allowed-license = "allow"
 # Our own crate is FSL-1.1-ALv2, which is not in `allow`. Every dependency is still checked against it.

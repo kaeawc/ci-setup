@@ -83,6 +83,53 @@ impl Repo<'_> {
     }
 }
 
+/// The git data API, for `pin`: reading refs, tags, commits, trees and a raw file, and making a tree and a
+/// commit. The token goes only in the Authorization header, and is never printed.
+pub(crate) struct GitData<'a> {
+    pub(crate) agent: &'a Agent,
+    pub(crate) api: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) token: Option<&'a str>,
+}
+
+impl GitData<'_> {
+    /// One GET under `repos/<name>/`, its body.
+    pub(crate) fn get(&self, path: &str, accept: &str) -> Result<Vec<u8>, String> {
+        let url = format!("{}/repos/{}/{}", self.api.trim_end_matches('/'), self.name, path);
+        with_retries(|| {
+            let mut get = self.agent.get(&url).header("Accept", accept);
+            if let Some(token) = self.token {
+                get = get.header("Authorization", format!("Bearer {token}"));
+            }
+            let mut res = get.call().map_err(|e| transport(&e))?;
+            match res.status().as_u16() {
+                200 => res.body_mut().with_config().limit(MOST).read_to_vec().map_err(|e| transport(&e)),
+                404 => Err(Miss::Final("it isn't there, or the token can't read it".to_owned())),
+                403 if limited(&mut res) => Err(Miss::Retry("the server answered 403: too many requests".to_owned())),
+                status => Err(refused(status)),
+            }
+        })
+    }
+
+    /// One POST of a JSON body under `repos/<name>/`, its body's answer: GitHub makes a tree or a commit with
+    /// 201, and reads one with 200.
+    pub(crate) fn post(&self, path: &str, body: &str) -> Result<Vec<u8>, String> {
+        let url = format!("{}/repos/{}/{}", self.api.trim_end_matches('/'), self.name, path);
+        with_retries(|| {
+            let mut post = self.agent.post(&url).header("Accept", "application/vnd.github+json").header("Content-Type", "application/json");
+            if let Some(token) = self.token {
+                post = post.header("Authorization", format!("Bearer {token}"));
+            }
+            let mut res = post.send(body).map_err(|e| transport(&e))?;
+            match res.status().as_u16() {
+                200 | 201 => res.body_mut().with_config().limit(MOST).read_to_vec().map_err(|e| transport(&e)),
+                403 if limited(&mut res) => Err(Miss::Retry("the server answered 403: too many requests".to_owned())),
+                status => Err(refused(status)),
+            }
+        })
+    }
+}
+
 /// The repository's Actions caches, through the REST API: listing them whole, and deleting one by id.
 /// The token goes only in the Authorization header, and is never printed.
 pub(crate) struct ActionCaches<'a> {

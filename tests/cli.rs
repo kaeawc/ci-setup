@@ -1720,51 +1720,44 @@ mod prune {
     }
 }
 
-/// `node scripts/pin.js`, which the release workflow runs with the API's answers saved as files.
-fn pin(args: &[&str]) -> (bool, String, String) {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/pin.js");
-    let out = Command::new("node").arg(script).args(args).output().expect("node");
-    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
-}
-
-#[test]
-fn pin_usage_names_every_command() {
-    let (ok, _, usage) = pin(&["nope", "1.2.3"]);
-    assert!(!ok);
-    for command in ["render", "tag", "peel", "reuse"] {
-        assert!(usage.contains(command), "{usage}");
-    }
-}
-
-#[test]
-fn a_release_tag_needs_a_binary_json_that_pins_the_built_archives() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pin");
-    let (dist, old) = (dir.join("dist"), dir.join("old.json"));
+/// `ci-setup pin`: the dist directory of version 1.2.3's three `.sha256` files, as the build job leaves them.
+fn pin_dist(job: &Job) -> String {
+    let dist = job.dir.join("pin-dist");
     fs::create_dir_all(&dist).expect("create");
-    let targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"];
-    for (n, target) in targets.iter().enumerate() {
+    for (n, target) in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"].iter().enumerate() {
         let name = format!("ci-setup-{target}-v1.2.3.tar.gz");
         fs::write(dist.join(format!("{name}.sha256")), format!("{}  {name}\n", n.to_string().repeat(64))).expect("write");
     }
-    fs::write(&old, r#"{"releases": "https://example.invalid", "version": "1.2.2", "sha256": {}}"#).expect("write");
-    let (dist, old) = (dist.to_str().expect("utf8"), old.to_str().expect("utf8"));
+    dist.to_str().expect("utf8").to_owned()
+}
 
-    // The rendered file pins the version and the archives' checksums, and keeps the rest.
-    let (ok, rendered, err) = pin(&["render", "1.2.3", dist, old]);
-    assert!(ok, "{err}");
-    let pinned: serde_json::Value = serde_json::from_str(&rendered).expect("json");
-    assert_eq!(pinned["version"], "1.2.3");
-    assert_eq!(pinned["releases"], "https://example.invalid");
-    assert_eq!(pinned["sha256"]["x86_64-unknown-linux-musl"], "0".repeat(64));
-    assert_eq!(pinned["sha256"]["aarch64-apple-darwin"], "2".repeat(64));
-    // And no render without all three archives of that version.
-    assert!(pin(&["render", "1.2.4", dist, old]).2.contains("has no ci-setup-x86_64-unknown-linux-musl-v1.2.4"));
+/// What `pin` renders from the old `binary.json` below, byte for byte.
+fn pin_rendered() -> String {
+    format!(
+        "{{\n  \"releases\": \"https://example.invalid\",\n  \"version\": \"1.2.3\",\n  \"sha256\": {{\n    \"x86_64-unknown-linux-musl\": \"{}\",\n    \"aarch64-unknown-linux-musl\": \"{}\",\n    \"aarch64-apple-darwin\": \"{}\"\n  }}\n}}\n",
+        "0".repeat(64),
+        "1".repeat(64),
+        "2".repeat(64)
+    )
+}
 
-    let sha = "a".repeat(40);
+/// The release commit's tree and the pinning tree, made by git itself (so the shas `pin` computes by hand
+/// are git's), in the fake's fixtures: the release commit `c…`, the tag object `d…` on the pinning commit
+/// `a…`, and the shas a fresh pin posts `e…` (its tree) and `f…` (its commit).
+struct PinFixture {
+    release: String,
+    tagged: String,
+    tag_object: String,
+    release_tree: String,
+    pinned_tree: String,
+    new_tree: String,
+    new_commit: String,
+    tree_json: String,
+    old_text: String,
+}
 
-    // A rerun reuses the tag only if it is the release commit's child whose tree is the release commit's with only
-    // binary.json replaced. The trees are made by git itself, so the SHA computed here is git's.
-    let repo = dir.join("repo");
+fn pin_fixture(job: &Job) -> PinFixture {
+    let repo = job.dir.join("pin-repo");
     fs::create_dir_all(&repo).expect("create");
     let git = |args: &[&str], input: &str| {
         let mut child = Command::new("git")
@@ -1782,90 +1775,140 @@ fn a_release_tag_needs_a_binary_json_that_pins_the_built_archives() {
         String::from_utf8(out.stdout).expect("utf8").trim().to_owned()
     };
     git(&["init", "-q"], "");
-    let old_text = fs::read_to_string(old).expect("read");
-    let (old_blob, new_blob) = (git(&["hash-object", "-w", "--stdin"], &old_text), git(&["hash-object", "-w", "--stdin"], &rendered));
+    let old_text = r#"{"releases": "https://example.invalid", "version": "1.2.2", "sha256": {}}"#.to_owned();
+    let (old_blob, new_blob) = (git(&["hash-object", "-w", "--stdin"], &old_text), git(&["hash-object", "-w", "--stdin"], &pin_rendered()));
     let (other, nested) = (git(&["hash-object", "-w", "--stdin"], "other\n"), git(&["hash-object", "-w", "--stdin"], "nested\n"));
     let sub = git(&["mktree"], &format!("100644 blob {nested}\tfile\n"));
     // `a.b` sorts before the directory `a` (as `a/`) in git, which is where a naive sort differs.
-    let entries = |binary: &str, extra: &str| {
-        format!("100644 blob {binary}\tbinary.json\n100644 blob {other}\ta.b\n040000 tree {sub}\ta\n100755 blob {other}\trun.sh\n{extra}")
+    let entries = |binary: &str| {
+        format!("100644 blob {binary}\tbinary.json\n100644 blob {other}\ta.b\n040000 tree {sub}\ta\n100755 blob {other}\trun.sh\n")
     };
-    let tree_of = |text: String| git(&["mktree"], &text);
-    let tree_json = |binary: &str| {
-        let list: Vec<String> = [
-            ("binary.json", "100644", "blob", binary),
-            ("a.b", "100644", "blob", &other),
-            ("a", "040000", "tree", &sub),
-            ("run.sh", "100755", "blob", &other),
-        ]
-        .iter()
-        .map(|(path, mode, kind, sha)| format!(r#"{{"path": "{path}", "mode": "{mode}", "type": "{kind}", "sha": "{sha}"}}"#))
-        .collect();
-        format!(r#"{{"truncated": false, "tree": [{}]}}"#, list.join(","))
-    };
-    let (release_tree, pinned_tree) = (tree_of(entries(&old_blob, "")), tree_of(entries(&new_blob, "")));
-    let extra_tree = tree_of(entries(&new_blob, &format!("100644 blob {other}\tEXTRA\n")));
-    let wrong_blob = git(&["hash-object", "-w", "--stdin"], &rendered.replace(&"1".repeat(64), &"f".repeat(64)));
-    let wrong_tree = tree_of(entries(&wrong_blob, ""));
+    let release_tree = git(&["mktree"], &entries(&old_blob));
+    let pinned_tree = git(&["mktree"], &entries(&new_blob));
     assert_ne!(release_tree, pinned_tree);
-
-    let (release, commit, tree_file) = ("c".repeat(40), dir.join("commit.json"), dir.join("tree.json"));
-    let (commit, tree_file) = (commit.to_str().expect("utf8"), tree_file.to_str().expect("utf8"));
-    fs::write(tree_file, tree_json(&old_blob)).expect("write");
-    let commit_json =
-        |parent: &str, tree: &str| format!(r#"{{"sha": "{sha}", "parents": [{{"sha": "{parent}"}}], "tree": {{"sha": "{tree}"}}}}"#);
-    fs::write(commit, commit_json(&release, &pinned_tree)).expect("write");
-    let (ok, _, err) = pin(&["reuse", "1.2.3", dist, &release, commit, tree_file, old]);
-    assert!(ok, "{err}");
-    fs::write(commit, commit_json(&sha, &pinned_tree)).expect("write");
-    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, tree_file, old]).2.contains("not the release commit"));
-    // Another file changed too, binary.json pinning other checksums, or the release commit's own tree.
-    for tree in [&extra_tree, &wrong_tree, &release_tree] {
-        fs::write(commit, commit_json(&release, tree)).expect("write");
-        let (ok, _, err) = pin(&["reuse", "1.2.3", dist, &release, commit, tree_file, old]);
-        assert!(!ok && err.contains(&format!("whose tree is {tree}, not {pinned_tree}")), "{err}");
+    let list: Vec<String> = [
+        ("binary.json", "100644", "blob", &old_blob),
+        ("a.b", "100644", "blob", &other),
+        ("a", "040000", "tree", &sub),
+        ("run.sh", "100755", "blob", &other),
+    ]
+    .iter()
+    .map(|(path, mode, kind, sha)| format!(r#"{{"path": "{path}", "mode": "{mode}", "type": "{kind}", "sha": "{sha}"}}"#))
+    .collect();
+    let tree_json = format!(r#"{{"truncated": false, "tree": [{}]}}"#, list.join(","));
+    PinFixture {
+        release: "c".repeat(40),
+        tagged: "a".repeat(40),
+        tag_object: "d".repeat(40),
+        release_tree,
+        pinned_tree,
+        new_tree: "e".repeat(40),
+        new_commit: "f".repeat(40),
+        tree_json,
+        old_text,
     }
-    fs::write(tree_file, r#"{"truncated": true, "tree": []}"#).expect("write");
-    assert!(pin(&["reuse", "1.2.3", dist, &release, commit, tree_file, old]).2.contains("tree is incomplete"));
+}
+
+/// The fake's answers for everything `pin` reads before it posts, with no tag named.
+fn pin_setup(job: &Job, fixture: &PinFixture) {
+    let mut server = job.server.lock().expect("lock");
+    server.pin_refs = Some("[]".to_owned());
+    server.pin_commits.insert(
+        fixture.release.clone(),
+        format!(r#"{{"sha": "{}", "parents": [], "tree": {{"sha": "{}"}}}}"#, fixture.release, fixture.release_tree),
+    );
+    server.pin_trees.insert(fixture.release_tree.clone(), fixture.tree_json.clone());
+    server.pin_binary.insert(fixture.release.clone(), fixture.old_text.clone());
+    server.pin_new_tree.clone_from(&fixture.new_tree);
+    server.pin_new_commit.clone_from(&fixture.new_commit);
+}
+
+/// The same with an annotated tag `v1.2.3` on a commit whose parent is `parent` and whose tree is the
+/// pinning tree `pin` expects.
+fn pin_tagged_setup(job: &Job, fixture: &PinFixture, parent: &str) {
+    pin_setup(job, fixture);
+    let mut server = job.server.lock().expect("lock");
+    server.pin_refs = Some(format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "tag", "sha": "{}"}}}}]"#, fixture.tag_object));
+    server.pin_tags.insert(
+        fixture.tag_object.clone(),
+        format!(r#"{{"sha": "{}", "tag": "v1.2.3", "object": {{"type": "commit", "sha": "{}"}}}}"#, fixture.tag_object, fixture.tagged),
+    );
+    server.pin_commits.insert(
+        fixture.tagged.clone(),
+        format!(r#"{{"sha": "{}", "parents": [{{"sha": "{parent}"}}], "tree": {{"sha": "{}"}}}}"#, fixture.tagged, fixture.pinned_tree),
+    );
 }
 
 #[test]
-fn a_tag_that_exists_is_found_and_peeled_to_its_commit() {
-    // A tag found by its API answer: none, a lightweight tag (releases before 0.3.3), an annotated one (the
-    // Release workflow's `release: run <id>`), or something to refuse.
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pin-tag");
-    fs::create_dir_all(&dir).expect("create");
-    let sha = "a".repeat(40);
-    let refs = dir.join("refs.json");
-    let refs = refs.to_str().expect("utf8");
-    let object = "d".repeat(40);
-    let refs_to = |kind: &str, sha: &str| format!(r#"[{{"ref": "refs/tags/v1.2.3", "object": {{"type": "{kind}", "sha": "{sha}"}}}}]"#);
-    fs::write(refs, r#"[{"ref": "refs/tags/v1.2.30", "object": {"type": "commit", "sha": "bbbb"}}]"#).expect("write");
-    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, String::new(), String::new()));
-    fs::write(refs, "[]").expect("write");
-    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, String::new(), String::new()));
-    fs::write(refs, refs_to("commit", &sha)).expect("write");
-    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, format!("commit {sha}"), String::new()));
-    fs::write(refs, refs_to("tag", &object)).expect("write");
-    assert_eq!(pin(&["tag", "1.2.3", refs]), (true, format!("tag {object}"), String::new()));
-    for (kind, bad) in [("tree", sha.as_str()), ("commit", "bbbb")] {
-        fs::write(refs, refs_to(kind, bad)).expect("write");
-        let (ok, out, err) = pin(&["tag", "1.2.3", refs]);
-        assert!(!ok && out.is_empty() && err.contains("not on a commit or a tag object"), "{err}");
-    }
+fn pin_makes_the_pinning_commit_and_posts_it() {
+    let job = Job::new("pin-fresh");
+    let fixture = pin_fixture(&job);
+    pin_setup(&job, &fixture);
+    let dist = pin_dist(&job);
+    job.run(&["pin", "1.2.3", &fixture.release, &dist])
+        .expect(0, &[&format!("pinning commit {} of {} made for v1.2.3", fixture.new_commit, fixture.release)]);
+    assert_eq!(job.outputs(), format!("sha={}\n", fixture.new_commit));
 
-    // An annotated tag's object, peeled to its commit: only v<version>'s, and only onto a commit.
-    let tag_file = dir.join("tag.json");
-    let tag_file = tag_file.to_str().expect("utf8");
-    let tag_object = |name: &str, kind: &str, on: &str| {
-        format!(r#"{{"sha": "{object}", "tag": "{name}", "message": "release: run 42\n", "object": {{"type": "{kind}", "sha": "{on}"}}}}"#)
-    };
-    fs::write(tag_file, tag_object("v1.2.3", "commit", &sha)).expect("write");
-    assert_eq!(pin(&["peel", "1.2.3", tag_file]), (true, sha.clone(), String::new()));
-    fs::write(tag_file, tag_object("v1.2.4", "commit", &sha)).expect("write");
-    assert!(pin(&["peel", "1.2.3", tag_file]).2.contains("is v1.2.4, not v1.2.3"));
-    fs::write(tag_file, tag_object("v1.2.3", "tag", &sha)).expect("write");
-    assert!(pin(&["peel", "1.2.3", tag_file]).2.contains("is on tag"));
+    let server = job.server.lock().expect("lock");
+    assert_eq!(server.pin_tree_posts.len(), 1, "one tree posted");
+    let posted_tree = &server.pin_tree_posts[0];
+    assert_eq!(posted_tree["base_tree"], fixture.release_tree);
+    assert_eq!(posted_tree["tree"].as_array().expect("one entry").len(), 1);
+    let entry = &posted_tree["tree"][0];
+    assert_eq!(
+        (entry["path"].as_str(), entry["mode"].as_str(), entry["type"].as_str()),
+        (Some("binary.json"), Some("100644"), Some("blob"))
+    );
+    let rendered = pin_rendered();
+    assert_eq!(entry["content"].as_str(), Some(rendered.as_str()));
+    assert_eq!(server.pin_commit_posts.len(), 1, "one commit posted");
+    let posted_commit = &server.pin_commit_posts[0];
+    assert_eq!(posted_commit["message"].as_str(), Some("Pin ci-setup 1.2.3 in binary.json"));
+    assert_eq!(posted_commit["tree"], fixture.new_tree);
+    assert_eq!(posted_commit["parents"].as_array().expect("one parent"), &[json!(fixture.release)]);
+}
+
+#[test]
+fn pin_reuses_the_pinning_commit_an_annotated_tag_already_names() {
+    let job = Job::new("pin-reuse");
+    let fixture = pin_fixture(&job);
+    pin_tagged_setup(&job, &fixture, &fixture.release.clone());
+    let dist = pin_dist(&job);
+    job.run(&["pin", "1.2.3", &fixture.release, &dist])
+        .expect(0, &[&format!("tag v1.2.3 is already on {}, the pinning commit of {}", fixture.tagged, fixture.release)]);
+    assert_eq!(job.outputs(), format!("sha={}\n", fixture.tagged));
+    let server = job.server.lock().expect("lock");
+    assert!(server.pin_tree_posts.is_empty() && server.pin_commit_posts.is_empty(), "nothing posted");
+}
+
+#[test]
+fn pin_refuses_a_tag_on_a_commit_that_is_not_the_pinning_one() {
+    let job = Job::new("pin-refused");
+    let fixture = pin_fixture(&job);
+    let other = "b".repeat(40);
+    pin_tagged_setup(&job, &fixture, &other);
+    let dist = pin_dist(&job);
+    job.run(&["pin", "1.2.3", &fixture.release, &dist]).expect(
+        1,
+        &[&format!(
+            "::error::tag v1.2.3 is on {}, whose parents are [{other}], not the release commit {}",
+            fixture.tagged, fixture.release
+        )],
+    );
+    assert_eq!(job.outputs(), "");
+    let server = job.server.lock().expect("lock");
+    assert!(server.pin_tree_posts.is_empty() && server.pin_commit_posts.is_empty(), "nothing posted");
+}
+
+#[test]
+fn pin_usage_and_a_tool_are_exit_2() {
+    let job = Job::new("pin-usage");
+    let dist = pin_dist(&job);
+    let release = "c".repeat(40);
+    // Two arguments after `pin`: the dist directory is missing.
+    job.run(&["pin", "1.2.3", &release]).expect(2, &["<DIST>"]);
+    job.run(&["--tools-file", "tools.json", "--tool", "repo-rules", "pin", "1.2.3", &release, &dist])
+        .expect(2, &["--tool does not go with pin"]);
 }
 
 /// `ci-setup recover`: recover.test.sh's cases, against a stand-in step and a stand-in cargo that record what they were

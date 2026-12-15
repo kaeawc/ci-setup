@@ -53,7 +53,7 @@ already higher.
 4. **It builds** the three archives, and the crate from its package.
 5. **It tags C** `v<version>`, with the App's token, then makes the GitHub release. The tag is annotated
    `release: run <id>`: on GitHub a job can push a tag and still fail, so only the tag says which run released a
-   version, and a later run asks it. A tool with an action (a `binary.json` and `scripts/pin-binary.sh`) tags C's
+   version, and a later run asks it. A tool with an action (a `binary.json`, pinned by `ci-setup pin`) tags C's
    pinning child instead: C with only `binary.json` changed to this version and the archives' checksums, which
    can't be in the tree they are built from. Whoever pins `@v<version>` runs that release's binary.
 6. **It publishes the crate** on crates.io. A version that is already there is skipped.
