@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
-use fake::{CACHE_TOKEN, Job, Network, Ran, TARGET, TOKEN};
+use fake::{CACHE_TOKEN, CacheRow, Job, Network, Ran, TARGET, TOKEN};
 use ring::digest::{SHA256, digest};
 use serde_json::json;
 
@@ -1587,6 +1587,136 @@ mod prune {
         assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
         assert!(cap_said(&out).contains("under the cap"), "{}", cap_said(&out));
         assert!(target.join("debug/incremental/old_crate-1").exists());
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn cache_row(id: u64, key: &str, size: u64, reference: &str, accessed: &str) -> CacheRow {
+        CacheRow { id, key: key.to_owned(), size, ref_: reference.to_owned(), accessed: accessed.to_owned() }
+    }
+
+    /// cache-budget.test.sh's list (ids 11-16).
+    fn budget_rows() -> Vec<CacheRow> {
+        vec![
+            cache_row(11, "v0-rust-test-Linux-x64-0a1b2c3d-1e2f3a4b", 2 * GIB, "refs/heads/main", "2026-12-01T00:00:00Z"),
+            cache_row(12, "v0-rust-test-Linux-x64-0a1b2c3d-9e8f7a6b", 2 * GIB, "refs/heads/main", "2026-12-10T00:00:00Z"),
+            cache_row(13, "v0-rust-lint-Linux-x64-0a1b2c3d-9e8f7a6b", GIB, "refs/heads/main", "2026-12-10T00:00:00Z"),
+            cache_row(14, "v0-rust-test-Linux-x64-0a1b2c3d-9e8f7a6b", GIB, "refs/pull/7/merge", "2026-12-11T00:00:00Z"),
+            cache_row(15, "fuzz-corpus-codec-12345678901", 1000, "refs/heads/main", "2026-12-11T00:00:00Z"),
+            cache_row(16, "v0-rust-lint-Linux-x64-ffffffff-9e8f7a6b", 1000, "refs/heads/main", "2026-12-01T00:00:00Z"),
+        ]
+    }
+
+    /// cache-prune.test.sh's entries (ids 1-4), served two a page, so two pages of them.
+    fn workspace_rows() -> Vec<CacheRow> {
+        let (sha1, sha2) = ("1".repeat(40), "2".repeat(40));
+        vec![
+            cache_row(1, &format!("workspace-test-Linux-X64-{sha1}"), 100, "refs/heads/main", "2026-12-13T01:00:00Z"),
+            cache_row(2, &format!("workspace-lint-Linux-X64-{sha1}"), 10, "refs/heads/main", "2026-12-13T01:00:00Z"),
+            cache_row(3, &format!("workspace-test-Linux-X64-{sha2}"), 100, "refs/heads/main", "2026-12-13T02:00:00Z"),
+            cache_row(4, &format!("workspace-test-Linux-X64-{sha1}"), 100, "refs/pull/9/merge", "2026-12-13T01:00:00Z"),
+        ]
+    }
+
+    fn caches_job(name: &str, rows: Vec<CacheRow>) -> Job {
+        let job = Job::new(name);
+        job.caches(rows);
+        job
+    }
+
+    fn caches_command(job: &Job, args: &[&str]) -> std::process::Output {
+        job.command(args).stdin(Stdio::null()).output().expect("run ci-setup")
+    }
+
+    fn caches_said(out: &std::process::Output) -> String {
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+
+    #[test]
+    fn caches_report_under_the_budget_is_0_and_over_it_is_1() {
+        let job = caches_job("caches-report", budget_rows());
+        job.run(&["prune", "--caches"]).expect(
+            0,
+            &[
+                "Actions cache: 6.00 GB of 8.00 GB budget",
+                "| v0-rust-test-Linux-x64-0a1b2c3d (refs/heads/main) | 2 | 4.00 GB |",
+                "::warning::v0-rust-test-Linux-x64-0a1b2c3d (refs/heads/main) holds 2 entries",
+            ],
+        );
+        assert!(job.deleted_caches().is_empty(), "a report deletes nothing");
+        job.run(&["prune", "--caches", "--budget", "5368709120"]).expect(
+            1,
+            &[
+                "Actions cache: 6.00 GB of 5.00 GB budget",
+                "::error::the Actions cache holds 6.00 GB, over its 5.00 GB budget: GitHub evicts past 10 GB",
+            ],
+        );
+        assert!(job.deleted_caches().is_empty(), "over budget without --delete deletes nothing");
+    }
+
+    #[test]
+    fn caches_stale_prints_only_the_superseded_id() {
+        let job = caches_job("caches-stale", budget_rows());
+        let out = caches_command(&job, &["prune", "--caches", "--stale"]);
+        assert_eq!(out.status.code(), Some(0), "{}", caches_said(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "11\n");
+        assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(job.deleted_caches(), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn caches_delete_across_pages_deletes_only_the_superseded() {
+        let job = caches_job("caches-delete", workspace_rows());
+        job.run(&["prune", "--caches", "--delete"]).expect(0, &["deleted superseded cache 1", "cache-prune: 1 superseded entries deleted"]);
+        assert_eq!(job.deleted_caches(), [1]);
+    }
+
+    #[test]
+    fn caches_delete_after_a_failed_page_deletes_nothing() {
+        let job = caches_job("caches-fail-page", workspace_rows());
+        job.fail_cache_page(2);
+        job.run(&["prune", "--caches", "--delete"]).expect(5, &["listing the Actions caches (page 2)"]);
+        assert!(job.deleted_caches().is_empty(), "nothing is deleted on a failed list");
+    }
+
+    #[test]
+    fn caches_bad_combinations_are_usage_errors_and_delete_nothing() {
+        let job = caches_job("caches-refuse", workspace_rows());
+        let file = job.dir.join("m.json");
+        fs::write(&file, "{}\n").expect("write");
+        let file = file.to_str().expect("utf8");
+        for args in [
+            vec!["prune", "--caches", file],
+            vec!["prune", "--caches", "--target-dir", "target"],
+            vec!["prune", "--caches", "--cap", "5M"],
+            vec!["prune", "--profile-dir", "target/release", "--caches"],
+            vec!["prune", "--delete"],
+            vec!["prune", "--stale"],
+            vec!["prune", "--budget", "5"],
+            vec!["prune", "--caches", "--budget", "8GB"],
+            vec!["prune", "--caches", "--stale", "--budget", "5"],
+            vec!["prune", "--caches", "--stale", "--delete"],
+        ] {
+            let out = caches_command(&job, &args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", caches_said(&out));
+            assert!(job.deleted_caches().is_empty(), "{args:?} deleted something");
+        }
+    }
+
+    #[test]
+    fn caches_report_appends_to_the_step_summary_without_its_commands() {
+        let job = caches_job("caches-summary", budget_rows());
+        let summary = job.dir.join("summary.md");
+        fs::write(&summary, "before\n").expect("write");
+        let out =
+            job.command(&["prune", "--caches"]).env("GITHUB_STEP_SUMMARY", &summary).stdin(Stdio::null()).output().expect("run ci-setup");
+        assert_eq!(out.status.code(), Some(0), "{}", caches_said(&out));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("::warning::"), "the report itself keeps its commands");
+        let text = fs::read_to_string(&summary).expect("read the summary");
+        assert!(text.starts_with("before\n"), "{text}");
+        assert!(text.contains("Actions cache: 6.00 GB of 8.00 GB budget"), "{text}");
+        assert!(text.contains("| v0-rust-test-Linux-x64-0a1b2c3d (refs/heads/main) | 2 | 4.00 GB |"), "{text}");
+        assert!(!text.contains("::"), "no command lines in the summary:\n{text}");
     }
 }
 

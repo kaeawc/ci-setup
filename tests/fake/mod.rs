@@ -41,6 +41,16 @@ pub(crate) struct Entry {
     pub(crate) network: Network,
 }
 
+/// One row of the Actions caches list, as `prune --caches` reads it.
+#[derive(Clone)]
+pub(crate) struct CacheRow {
+    pub(crate) id: u64,
+    pub(crate) key: String,
+    pub(crate) size: u64,
+    pub(crate) ref_: String,
+    pub(crate) accessed: String,
+}
+
 #[derive(Default)]
 pub(crate) struct Server {
     /// The releases' archives.
@@ -59,6 +69,13 @@ pub(crate) struct Server {
     pub(crate) waits_for: Option<PathBuf>,
     /// The bodies of the questions asked of the cache service.
     pub(crate) asked: Vec<Value>,
+    /// The Actions caches list, served two a page however many were asked for, so a list
+    /// of more than two takes more than one page.
+    pub(crate) cache_list: Vec<CacheRow>,
+    /// The Actions cache ids a DELETE named, in the order they came.
+    pub(crate) cache_deleted: Vec<u64>,
+    /// The caches list page that fails, if any.
+    pub(crate) cache_fail_page: Option<u64>,
     served: BTreeMap<String, u32>,
 }
 
@@ -163,6 +180,24 @@ impl Job {
     /// Adds a cache entry.
     pub(crate) fn cache(&self, key: &str, archive: Vec<u8>, network: Network) {
         self.server.lock().expect("lock").entries.push(Entry { key: key.to_owned(), archive, network });
+    }
+
+    /// Puts the given rows in the Actions caches list, and clears what was deleted from it.
+    pub(crate) fn caches(&self, rows: Vec<CacheRow>) {
+        let mut server = self.server.lock().expect("lock");
+        server.cache_list = rows;
+        server.cache_deleted.clear();
+        server.cache_fail_page = None;
+    }
+
+    /// Makes one page of the Actions caches list fail.
+    pub(crate) fn fail_cache_page(&self, page: u64) {
+        self.server.lock().expect("lock").cache_fail_page = Some(page);
+    }
+
+    /// The Actions cache ids deleted so far, in the order they were deleted.
+    pub(crate) fn deleted_caches(&self) -> Vec<u64> {
+        self.server.lock().expect("lock").cache_deleted.clone()
     }
 
     /// Puts a file where `{url}/releases` and then `path` lead, as a release's download does.
@@ -299,6 +334,7 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
     let mut body = vec![0; length];
     reader.read_exact(&mut body).expect("the request's body");
     let path = head.split(' ').nth(1).unwrap_or_default();
+    let method = head.split(' ').next().unwrap_or_default();
     let bearer = header("authorization").unwrap_or_default();
     let mut server = shared.lock().expect("lock");
     let (status, range, reply, send) = if let Some(asked) = path.strip_prefix("/api/repos/owner/app/") {
@@ -309,7 +345,42 @@ fn answer(stream: TcpStream, shared: &Mutex<Server>, url: &str) {
             let _ = (&stream).write_all(head.as_bytes());
             return;
         }
-        let (status, reply) = api(&server, asked).map_or_else(|| (404, b"{}".to_vec()), |reply| (200, reply));
+        let (status, reply) = if method == "DELETE" {
+            match asked.strip_prefix("actions/caches/").and_then(|id| id.parse::<u64>().ok()) {
+                Some(id) => {
+                    server.cache_deleted.push(id);
+                    (204, Vec::new())
+                }
+                None => (404, b"{}".to_vec()),
+            }
+        } else if let Some(query) = asked.strip_prefix("actions/caches?") {
+            let page = query.split('&').find_map(|part| part.strip_prefix("page=")).and_then(|page| page.parse::<u64>().ok()).unwrap_or(1);
+            if server.cache_fail_page == Some(page) {
+                (502, b"bad gateway".to_vec())
+            } else {
+                // Two a page, whatever was asked for, so more than two rows take more than one page.
+                let start = usize::try_from(page.saturating_sub(1) * 2).unwrap_or(usize::MAX);
+                let rows: Vec<Value> = server
+                    .cache_list
+                    .iter()
+                    .skip(start)
+                    .take(2)
+                    .map(|row| {
+                        json!({
+                            "id": row.id,
+                            "key": row.key,
+                            "size_in_bytes": row.size,
+                            "ref": row.ref_,
+                            "last_accessed_at": row.accessed,
+                        })
+                    })
+                    .collect();
+                let total = server.cache_list.len();
+                (200, json!({"total_count": total, "actions_caches": rows}).to_string().into_bytes())
+            }
+        } else {
+            api(&server, asked).map_or_else(|| (404, b"{}".to_vec()), |reply| (200, reply))
+        };
         let length = reply.len();
         (status, None, reply, length)
     } else if path.starts_with("/releases/") {
