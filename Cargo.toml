@@ -4,7 +4,7 @@ description = "Gets a CI job ready in one step: the code, the pinned Rust toolch
 version = "0.3.7"
 edition = "2024"
 rust-version = "1.99"
-license = "MIT OR Apache-2.0"
+license = "FSL-1.1-ALv2"
 repository = "https://github.com/tinkworks/ci-setup"
 include = ["src/**", "README.md", "LICENSE-*"]
 
