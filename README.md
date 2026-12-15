@@ -146,6 +146,36 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   `target` was 220 MB, then 393 MB, then 275 MB, of which `incremental`, which `prune` leaves, is 90 MB. The next build
   compiled nothing.
 
+## Retrying a broken cache once
+
+An odd build failure is often a broken `target`, not broken code, and `cargo clean` pays a whole cold build to fix it.
+`ci-setup recover -- <command>` runs a cargo step. When it fails with one of the signatures below, it applies that
+signature's narrow fix once, says what it did, and runs the step once more. Anything else, an ordinary compile error or a
+failing test, ends as it would have. It replaces rust-build's `scripts/ci/recover.sh`.
+
+```yaml
+- run: ci-setup recover -- cargo clippy --all-targets --profile ci -- -D warnings
+```
+
+| Signature, in stderr | Fix | What it touches | Retry |
+| --- | --- | --- | --- |
+| "No space left on device" | prune every `incremental/`, and each `target/<triple>/` untouched since `target-cap.sh stamp` | `incremental/` dirs, those triples | only if that freed space |
+| `error[E0463]: can't find crate for` `core`, `std` or `alloc` | none: names `rustup target add <triple>` | nothing | never |
+| `error[E0460]` found possibly newer version of crate, `error[E0786]` invalid metadata | `cargo clean -p` each crate named, not the toolchain's own, in the step's profile | what `cargo clean -p` removes | once |
+| an ICE or panic, with `rustc_incremental` or the dep graph; "failed to write bytecode" | delete every `incremental/` | `target/[<triple>/]<profile>/incremental` | once |
+| rustdoc's "invalid template", a `trait.impl` file, an error that failed to modify `doc/` | delete every `doc/` | `target/doc`, `target/<triple>/doc` | once |
+| "Blocking waiting for file lock" | none: names who holds the lock, and leaves it | nothing | never |
+
+- The first row that matches wins: a full disk causes the others' symptoms.
+- The exit status is the command's, or the retry's when it retried; a command that can't be started is 127, and one
+  ended by a signal 128 plus the signal, as in a shell. Its stdout and stderr go through as they come, byte for byte;
+  stderr is matched a line at a time on the way, and the log is not kept.
+- The target dir is `CARGO_TARGET_DIR`, else `target` at the repository's root. A fix removes only paths inside it, and
+  nothing when it is a symlink. Removing `incremental/` keeps cargo's fingerprints, so the retry compiles only what
+  changed. With `incremental = false` in the profile, as in a CI profile, those rows find nothing to remove and don't
+  retry.
+- The action's binary has `recover` from the first release after 0.3.5.
+
 ## The sibling tools
 
 `tools.json`, beside `binary.json`, pins one version of each of the other tinkworks tools (repo-rules, lock-rules,
@@ -218,6 +248,8 @@ arguments, so a later step that pushes needs its own.
 | 9 | A disk error |
 | 10 | `prune` found no cargo messages it can use, or none that fit the directory, and deleted nothing |
 | 11 | A sibling tool could not be downloaded, its SHA-256 is not the pinned one, or `tar` could not unpack it |
+
+`ci-setup recover` exits with its command's status instead: [retrying a broken cache once](#retrying-a-broken-cache-once).
 
 After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With
 `cache-failure: warn`, 5, 6 and 7 are a warning and 0; 11 never is. The binary on its own fails unless it gets `--cache-failure warn`.

@@ -17,6 +17,8 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
 - `src/gitdir.rs`: where `.git` really is, through symlinks and for a worktree. No archive may write there.
 - `src/prune.rs`: `ci-setup prune`: what cargo's JSON messages use, and the entries of a profile's `deps`, `build` and
   `.fingerprint` that it doesn't. Only a name of the shape `name-<16 hex>` (cargo up to 1.99), or a unit directory `build/<package>/<16 hex>` (1.100), is ever deleted: an unknown name is kept.
+- `src/recover.rs`: `ci-setup recover`: the broken-cache table, the stderr matcher and the run, fix, retry loop, all
+  pure; `Real` alone runs the step and removes paths, only inside the target dir and never through a symlink.
 - `src/tools.rs`: `--tool`: a sibling tool that `tools.json` pins, downloaded, checked against its SHA-256, unpacked by
   the system's `tar` and moved in place under its name. A tool's failure is never only a warning.
 - `src/failure.rs`: the exit codes.

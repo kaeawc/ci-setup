@@ -8,12 +8,14 @@ mod github;
 mod place;
 mod plan;
 mod prune;
+mod recover;
 mod say;
 mod target;
 mod tools;
 mod unpack;
 
 use std::env;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
@@ -47,7 +49,7 @@ use unpack::Stage;
                   6 a damaged archive, 7 an archive that names a path outside its own, 8 rustup failed, 9 a disk \
                   error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
                   unpacked. After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With \
-                  --cache-failure warn, 5, 6 and 7 are a warning and 0."
+                  --cache-failure warn, 5, 6 and 7 are a warning and 0. `recover` exits with its command's status."
 )]
 struct Cli {
     /// The full commit id to check out [default: the run's]
@@ -85,12 +87,22 @@ struct Cli {
     command: Option<Step>,
 }
 
-/// What else it does, after the build and before the cache is saved.
+/// What else it does, in a later step of the job.
 #[derive(Subcommand)]
 enum Step {
     /// Deletes from a profile's directory in `target` what the build doesn't use, so that an entry saved after a
     /// `partial` hit doesn't keep the crates of older profiles, features and lockfiles.
     Prune(Prune),
+    /// Runs a cargo step. If it fails with a known broken-cache signature, applies that signature's narrow fix once and
+    /// retries once. Exits with the command's status, or the retry's.
+    Recover(Recover),
+}
+
+#[derive(Args)]
+struct Recover {
+    /// The command and its arguments, after `--`.
+    #[arg(value_name = "COMMAND", required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -168,6 +180,11 @@ fn main() -> ExitCode {
             Err(Kind::Usage)
         }
         Some(Step::Prune(prune)) => prune_target(prune),
+        Some(Step::Recover(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with recover: it only runs a command");
+            Err(Kind::Usage)
+        }
+        Some(Step::Recover(step)) => return ExitCode::from(recover::recover(&mut recover::Real::new(step.command.clone()))),
         None => run(&cli, Instant::now()),
     };
     match result {
