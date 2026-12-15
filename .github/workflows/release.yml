@@ -42,8 +42,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The version line of a Cargo.toml's [package] or [workspace.package].
-  VERSION_AWK: '/^\[/ { p = ($0 == "[package]" || $0 == "[workspace.package]") } p && /^version *=/ { gsub(/^[^"]*"|".*$/, ""); print; exit }'
   # Deletes release-in-progress only if it is still on $before: a run deletes its own lock, never another's.
   UNLOCK: >-
     mutation($id: ID!, $before: GitObjectID!) { updateRefs(input: {repositoryId: $id, refUpdates: [{name:
@@ -59,8 +57,18 @@ env:
       fi
     }
     field() { sed -n "s/^$1=//p" "$RUNNER_TEMP/plan"; }
+    # Runs release-plan gather: its key=value facts on stdout. It can't read: the step fails.
+    gather() {
+      if ! "$PLAN" gather "$@" 2>"$RUNNER_TEMP/gather-err"; then
+        sed 's/^/::error::/' "$RUNNER_TEMP/gather-err"
+        exit 2
+      fi
+    }
+    # A value of the key=value lines on stdin.
+    value() { sed -n "s/^$1=//p"; }
     # The tag $1, as "<commit> <run>": the run its annotation names (`release: run <id>`), unknown when it names
-    # none (a lightweight tag, or one made by hand). Nothing when there is no such tag.
+    # none (a lightweight tag, or one made by hand). Nothing when there is no such tag. For the release job's Tag
+    # step, which checks out C; the other steps use `gather tag`.
     tag_of() {
       local ref
       ref=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$1" \
@@ -74,38 +82,12 @@ env:
         *) echo "${ref#* } unknown" ;;
       esac
     }
-    # What `--tag-run` wants for the tag $1: a run id, unknown, or none.
-    tag_run() {
-      local t
-      t=$(tag_of "$1") || return
-      if [[ -n "$t" ]]; then echo "${t#* }"; else echo none; fi
-    }
-    # The highest X.Y.Z version tagged on GitHub, or none.
-    highest() {
-      local tags h
-      tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/v")') || return
-      h=$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$tags" | sort -V | tail -1 || true)
-      echo "${h:-none}"
-    }
-    # ci.yml's verdict at exactly this commit: its newest push run on main, whose latest attempt counts. Any
-    # conclusion other than success or cancelled (timed_out, startup_failure, ...) is a failure to release-plan.
-    verdict() {
-      gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$1&per_page=1" \
-        --jq '.workflow_runs[0] | if . == null then "none" elif .status != "completed" then "pending"
-          elif .conclusion == "success" or .conclusion == "cancelled" then .conclusion else "failure" end'
-    }
-    # The version at C, the parent of this run's lock $LOCK.
-    lock_version() {
-      local c
-      c=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$LOCK" --jq '.parents[0].sha') || return
-      gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$c" -H 'Accept: application/vnd.github.raw' | awk "$VERSION_AWK"
-    }
-    # A job's cleanup: asks `lock` about this run's own lock $LOCK as another run would, this run $1 (failure, or
-    # success once all is done), the version $2 and main's Cargo.toml in the directory $3. Deletes the lock,
-    # compare-and-set, only when the answer is delete: never while a tag that names this run has a release to finish.
+    # A job's cleanup: asks `lock` about this run's own lock as another run would, this run $1 (failure, or success
+    # once all is done), the version $2 and main's Cargo.toml in the directory $3. Deletes the lock, compare-and-set,
+    # only when the answer is delete: never while a tag that names this run has a release to finish.
     cleanup() {
       local tagrun
-      tagrun=$(tag_run "v$2") || return
+      tagrun=$(gather tag --version "$2" | value tag-run) || return
       plan -C "$3" lock --run 0 --owner "$GITHUB_RUN_ID" --owner-status "$1" --tag-run "$tagrun" --held "$2"
       if [[ "$(field action)" != delete ]]; then
         echo "The lock stays: $(field why)." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -184,32 +166,28 @@ jobs:
           api="repos/$GITHUB_REPOSITORY"
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
           refuse() { echo "::error::$*"; exit 1; }
-          ref_at() { gh api "$api/git/matching-refs/$1" --jq ".[] | select(.ref == \"refs/$1\") | .object.sha"; }
-          version_at() { gh api "$api/contents/Cargo.toml?ref=$1" -H 'Accept: application/vnd.github.raw' | awk "$VERSION_AWK"; }
 
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             c=$GITHUB_SHA
           else
-            # The facts about the lock that is there, if any, for `lock` to decide on: main's version is this
-            # checkout's, the tip as dispatched.
-            lock=$(ref_at "$LOCK_REF")
-            facts=(--owner none)
-            if [[ -n "$lock" ]]; then
-              owner=$(gh api "$api/git/commits/$lock" --jq '[.message | capture("^release lock: run (?<id>[0-9]+)") | .id][0] // "unknown"')
-              parent=$(gh api "$api/git/commits/$lock" --jq '.parents[0].sha')
-              facts=(--owner "$owner")
-              if [[ "$owner" != unknown && "$owner" != "$RUN" ]]; then
-                status=$(gh api "$api/actions/runs/$owner" --jq 'if .status == "completed" then .conclusion else .status end') || status=unknown
-                held=$(version_at "$parent")
-                tagrun=$(tag_run "v$held")
-                facts+=(--owner-status "$status" --tag-run "$tagrun" --held "$held")
-              fi
+            # The lock facts, read by release-plan gather: what `lock` decides on, and the lock's sha and (for this
+            # run's own lock) its parent C and held version.
+            lock_facts=$(gather lock --run "$RUN")
+            lock=$(value lock <<<"$lock_facts")
+            owner=$(value owner <<<"$lock_facts")
+            facts=(--owner "$owner")
+            if [[ "$owner" != none && "$owner" != unknown && "$owner" != "$RUN" ]]; then
+              status=$(value owner-status <<<"$lock_facts")
+              held=$(value held <<<"$lock_facts")
+              tagrun=$(value tag-run <<<"$lock_facts")
+              facts+=(--owner-status "$status" --tag-run "$tagrun" --held "$held")
             fi
             plan lock --run "$RUN" "${facts[@]}"
             why=$(field why)
             case "$(field action)" in
               continue)
                 if [[ -n "$lock" && "$owner" == "$RUN" ]]; then
+                  parent=$(value parent <<<"$lock_facts")
                   c=$parent
                   echo "lock=$lock" >>"$GITHUB_OUTPUT"
                   say "$why: C stays ${c:0:12}."
@@ -236,30 +214,13 @@ jobs:
 
           tip=$GITHUB_SHA
           if [[ -z "${c:-}" ]]; then
-            # Wait for the tip's own run (a few minutes for one that hasn't started): if it goes green, the tip is C.
-            for i in $(seq 45); do
-              v=$(verdict "$tip")
-              [[ "$v" == pending || ("$v" == none && $i -le 5) ]] || break
-              sleep 60
-            done
-            # What `pick` chooses from: main's first parents from the tip, `<sha> <time> <verdict>`, down to the first
-            # green one, or past the limit without an override; and on down to `require`, which has to be listed.
-            need=""
-            if [[ "$REQUIRE" =~ ^[0-9a-f]{40}$ ]] && grep -qx "$REQUIRE" < <(git rev-list --first-parent --max-count=200 "$tip"); then
-              need=$REQUIRE
-            fi
-            n=0
-            green=""
-            while read -r sha time; do
-              v=$(verdict "$sha" </dev/null)
-              echo "$sha $time $v" >>"$RUNNER_TEMP/commits"
-              [[ "$sha" != "$need" ]] || need=""
-              [[ -n "$green" || "$v" != success ]] || green=$sha
-              [[ -z "$green" || -n "$need" ]] || break
-              n=$((n + 1))
-              if [[ -z "$green" && -z "$OVERRIDE" ]] && ((n > MAX_COMMITS)); then break; fi
-            done < <(git log --first-parent --max-count=200 --format='%H %ct' "$tip")
-            top=$(highest)
+            # Wait for the tip's own run, then walk main's first parents, each with its own CI verdict: gather pick
+            # writes the list pick reads and prints highest=.
+            gather_args=(pick --tip "$tip" --commits "$RUNNER_TEMP/commits" --max-commits "$MAX_COMMITS" --wait-minutes 45)
+            if [[ -n "$OVERRIDE" ]]; then gather_args+=(--override "$OVERRIDE"); fi
+            if [[ -n "$REQUIRE" ]]; then gather_args+=(--require "$REQUIRE"); fi
+            gather "${gather_args[@]}" >"$RUNNER_TEMP/gather-pick"
+            top=$(value highest <"$RUNNER_TEMP/gather-pick")
             args=(--commits "$RUNNER_TEMP/commits" --highest "$top" --max-commits "$MAX_COMMITS" --max-hours "$MAX_HOURS")
             if [[ -n "$OVERRIDE" ]]; then args+=(--override "$OVERRIDE"); fi
             if [[ -n "$REQUIRE" ]]; then args+=(--require "$REQUIRE"); fi
@@ -319,14 +280,13 @@ jobs:
         run: |
           set -euo pipefail
           eval "$RELEASE_SH"
-          tag=$(tag_of "v$VERSION")
-          if [[ -n "$tag" && -n "$RESUMED" && "${tag#* }" == "$GITHUB_RUN_ID" ]]; then
+          tag_run=$(gather tag --version "$VERSION" | value tag-run)
+          if [[ -n "$RESUMED" && "$tag_run" == "$GITHUB_RUN_ID" ]]; then
             echo "v$VERSION is this release's own tag already."
             exit 0
           fi
-          v=$(verdict "$C")
-          top=$(highest)
-          echo "$C $(git show -s --format=%ct "$C") $v" >"$RUNNER_TEMP/c"
+          gather pick --tip "$C" --commits "$RUNNER_TEMP/c" --max-commits 0 >"$RUNNER_TEMP/gather-pick"
+          top=$(value highest <"$RUNNER_TEMP/gather-pick")
           plan pick --commits "$RUNNER_TEMP/c" --highest "$top"
           [[ "$(field mode)" == release ]] || { echo "::error::under the lock: $(field why)"; exit 1; }
 
@@ -340,7 +300,8 @@ jobs:
         run: |
           set -euo pipefail
           eval "$RELEASE_SH"
-          version=$(lock_version)
+          # This run's lock's version: the version at its parent C.
+          version=$(gather lock --run "$GITHUB_RUN_ID" | value held)
           # main's Cargo.toml as it is now, for whether main is past that version.
           mkdir -p "$RUNNER_TEMP/main"
           gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=main" -H 'Accept: application/vnd.github.raw' >"$RUNNER_TEMP/main/Cargo.toml"
@@ -378,7 +339,15 @@ jobs:
           ref: ${{ needs.pick.outputs.c }}
       - run: rustup show active-toolchain || rustup toolchain install
       - run: rustup target add "$TARGET"
-      - run: cargo build --release --locked --target "$TARGET"
+      # ring (rustls' crypto) compiles a little C and assembly; musl targets need musl-gcc.
+      - name: Install musl-tools
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --target "$TARGET"
       # The name cargo-binstall looks for without any configuration.
       - name: Package
         run: |
@@ -417,9 +386,9 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo package --locked
 
-  # The tag, then the GitHub release. A tool with an action (binary.json) tags C's pinning child instead:
-  # C with only binary.json changed to this version's checksums, which can't be in the tree they are built
-  # from. The tag is made with the App's token, which the tag ruleset allows.
+  # The tag, then the GitHub release. A tool with an action (binary.json and scripts/pin-binary.sh) tags C's
+  # pinning child instead: C with only binary.json changed to this version's checksums, which can't be in the
+  # tree they are built from. The tag is made with the App's token, which the tag ruleset allows.
   release:
     needs: [pick, build, package]
     if: needs.pick.outputs.dry == 'false'
@@ -534,7 +503,6 @@ jobs:
     env:
       NAME: ${{ needs.pick.outputs.name }}
       VERSION: ${{ needs.pick.outputs.version }}
-      CRATES_API: https://crates.io/api/v1
     steps:
       - name: Hold the lock
         env:
@@ -552,40 +520,8 @@ jobs:
       - name: Publish
         run: |
           set -euo pipefail
-          ua="$NAME-release (github.com/$GITHUB_REPOSITORY)"
-          status=$(curl -sS -o crate.json -w '%{http_code}' -A "$ua" "$CRATES_API/crates/$NAME")
-          case "$status" in
-            404)
-              echo "::warning::$NAME isn't on crates.io yet: publish the first version by hand, then add the trusted publisher"
-              exit 0
-              ;;
-            200) ;;
-            *)
-              echo "::error::crates.io answered $status for $NAME"
-              exit 1
-              ;;
-          esac
-          if jq -e --arg v "$VERSION" 'any(.versions[]; .num == $v)' crate.json >/dev/null; then
-            echo "$NAME $VERSION is already on crates.io"
-            exit 0
-          fi
-          rm crate.json
-          jwt=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=crates.io" | jq -r .value)
-          echo "::add-mask::$jwt"
-          token=$(JWT="$jwt" jq -n '{jwt: env.JWT}' | curl -sS --fail-with-body -A "$ua" \
-            -H 'Content-Type: application/json' --data @- "$CRATES_API/trusted_publishing/tokens" | jq -r .token)
-          if [[ -z "$token" || "$token" == null ]]; then
-            echo "::error::crates.io issued no token: is the trusted publisher (this repo, release.yml, crates-io) set?"
-            exit 1
-          fi
-          echo "::add-mask::$token"
-          revoke() {
-            curl -fsS -A "$ua" -X DELETE -H "Authorization: Bearer $token" "$CRATES_API/trusted_publishing/tokens" >/dev/null ||
-              echo "::warning::could not revoke the crates.io token; it expires on its own within 30 minutes"
-          }
-          trap revoke EXIT
-          CARGO_REGISTRY_TOKEN="$token" cargo publish --locked
+          PLAN=$(PINNED_DIR="$RUNNER_TEMP/tools" scripts/pinned-binary.sh tinkworks/release-plan)
+          "$PLAN" publish-crate --name "$NAME" --version "$VERSION"
 
   # The pull request that moves main past the release, written on main's tip as it is now (a re-run writes it
   # again on the new tip): `release-plan bump` sets the version to the higher of main's and the next patch and
@@ -626,25 +562,25 @@ jobs:
           set -euo pipefail
           eval "$RELEASE_SH"
           api="repos/$GITHUB_REPOSITORY"
-          branch=release-bump
-          tip=$(git rev-parse HEAD)
           # main's release-plan, kept outside the tree it writes.
           PLAN=$(PINNED_DIR="$RUNNER_TEMP/tools" scripts/pinned-binary.sh tinkworks/release-plan)
           export PLAN # for RELEASE_SH's plan
           # The tag has to name this run before its binary.json is copied or the lock goes because there is
           # nothing to bump.
-          tag=$(tag_of "v$VERSION")
-          if [[ -z "$tag" ]]; then
+          tag_facts=$(gather tag --version "$VERSION")
+          tag_commit=$(value commit <<<"$tag_facts")
+          tag_run=$(value tag-run <<<"$tag_facts")
+          if [[ "$tag_run" == none ]]; then
             echo "::error::v$VERSION has no tag: this run didn't release it"
             exit 1
-          elif [[ "${tag#* }" != "$GITHUB_RUN_ID" ]]; then
-            echo "::error::v$VERSION's tag names run ${tag#* }, not this one: this run didn't release it"
+          elif [[ "$tag_run" != "$GITHUB_RUN_ID" ]]; then
+            echo "::error::v$VERSION's tag names run $tag_run, not this one: this run didn't release it"
             exit 1
           fi
           plan bump --released "$VERSION"
           next=$(field version)
-          if [[ "${tag%% *}" != "$C" ]]; then
-            gh api "$api/contents/binary.json?ref=${tag%% *}" -H 'Accept: application/vnd.github.raw' >binary.json
+          if [[ "$tag_commit" != "$C" ]]; then
+            gh api "$api/contents/binary.json?ref=$tag_commit" -H 'Accept: application/vnd.github.raw' >binary.json
           fi
 
           mapfile -t files < <(git diff --name-only)
@@ -654,28 +590,14 @@ jobs:
             cleanup success "$VERSION" .
             exit 0
           fi
-          # A commit made through the API with the App's token: GitHub signs it, and no credentials touch the disk.
-          entries=$(for f in "${files[@]}"; do jq -n --arg p "$f" --rawfile c "$f" '{path: $p, mode: "100644", type: "blob", content: $c}'; done | jq -s .)
-          tree=$(jq -n --arg base "$(git rev-parse 'HEAD^{tree}')" --argjson t "$entries" '{base_tree: $base, tree: $t}' |
-            gh api --method POST "$api/git/trees" --input - --jq .sha)
-          title="Bump to $next after v$VERSION"
-          commit=$(jq -n --arg m "$title" --arg t "$tree" --arg p "$tip" '{message: $m, tree: $t, parents: [$p]}' |
-            gh api --method POST "$api/git/commits" --input - --jq .sha)
-          if gh api "$api/git/ref/heads/$branch" >/dev/null 2>&1; then
-            gh api --method PATCH "$api/git/refs/heads/$branch" -f "sha=$commit" -F force=true >/dev/null
-          else
-            gh api --method POST "$api/git/refs" -f "ref=refs/heads/$branch" -f "sha=$commit" >/dev/null
-          fi
-          list=$(printf '%s, ' "${files[@]}")
-          body="v$VERSION is out. This moves main to $next (${list%, }), so main carries the next version again.
-
-          Until it merges, the release lock (release-in-progress) stays and a new release is refused. Merge it, then dispatch Release. Its \`ci\` checks only that this diff moves versions; if main moved under it, re-run this run's bump job."
-          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
-          if [[ -n "$pr" ]]; then
-            gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
-          else
-            pr=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" --base main --title "$title" --body "$body")
-          fi
+          # The commit through the git data API with the App's token: GitHub signs it, and no credentials touch
+          # the disk. A binary.json that differs from HEAD rides along as an --include.
+          bump_args=(bump --released "$VERSION" --open-pr --branch release-bump --base main)
+          for f in "${files[@]}"; do
+            if [[ "$f" == binary.json ]]; then bump_args+=(--include binary.json); fi
+          done
+          plan "${bump_args[@]}"
+          pr=$(field pr)
           echo "Bump pull request: $pr" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # A failed or cancelled job: this run's lock goes when `lock` says so, as it would to another run: no tag of
@@ -705,5 +627,5 @@ jobs:
           eval "$RELEASE_SH"
           PLAN=$(PINNED_DIR="$RUNNER_TEMP/tools" scripts/pinned-binary.sh tinkworks/release-plan)
           export PLAN # for RELEASE_SH's plan
-          version=$(lock_version)
+          version=$(gather lock --run "$GITHUB_RUN_ID" | value held)
           cleanup failure "$version" .
