@@ -7,6 +7,7 @@ mod download;
 mod failure;
 mod gitdir;
 mod github;
+mod host;
 mod place;
 mod plan;
 mod prune;
@@ -46,12 +47,13 @@ use unpack::Stage;
     version,
     about,
     after_help = "Run it through the action: GitHub gives the cache service's address and token only to actions.\n\n\
-                  Exit codes: 0 ready (a cache that missed is named), 1 `prune --caches` over its budget, 2 bad usage, 3 git failed, 4 no \
+                  Exit codes: 0 ready (a cache that missed is named), 1 `prune --caches` over its budget or a failed `host` check, 2 bad usage, 3 git failed, 4 no \
                   rust-toolchain.toml or Cargo.lock at the commit, 5 GitHub's API, the cache service or a download failed, \
                   6 a damaged archive, 7 an archive that names a path outside its own, 8 rustup failed, 9 a disk \
                   error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
                   unpacked. After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With \
-                  --cache-failure warn, 5, 6 and 7 are a warning and 0. `recover` exits with its command's status."
+                  --cache-failure warn, 5, 6 and 7 are a warning and 0. `recover` exits with its command's status. \
+                  `host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when rustc cannot be run."
 )]
 struct Cli {
     /// The full commit id to check out [default: the run's]
@@ -99,6 +101,37 @@ enum Step {
     /// Runs a cargo step. If it fails with a known broken-cache signature, applies that signature's narrow fix once and
     /// retries once. Exits with the command's status, or the retry's.
     Recover(Recover),
+    /// The low-disk, low-memory mode for small machines: tells whether it is on, prints its settings, checks the free
+    /// disk, or removes `incremental/` dirs and other triples' output. The port of rust-build's `low-disk.sh`.
+    Host(Host),
+}
+
+#[derive(Args)]
+struct Host {
+    #[command(subcommand)]
+    command: HostCommand,
+}
+
+#[derive(Subcommand)]
+enum HostCommand {
+    /// Prints the mode and why, the free disk, the RAM and CPU count, and the build job cap when on.
+    Status,
+    /// Exits 0 when the low-disk mode is on, 1 when it is off.
+    Enabled,
+    /// Prints the export lines for the mode (four when on, starting `RB_LOW_DISK=1`; just `RB_LOW_DISK=0` when off).
+    Env,
+    /// Prints the settings as a cargo config block, with the build job cap.
+    CargoConfig,
+    /// Exits 1 when the free disk at the target dir is under GB (whole GiB).
+    Preflight {
+        /// Free GiB needed [default: `$RB_MIN_FREE_GB`, else 3 in the mode, 6 outside it]
+        #[arg(value_name = "GB")]
+        gb: Option<String>,
+    },
+    /// Deletes every profile's `incremental/` dir and each known target triple's output but the host's, under
+    /// `$CARGO_TARGET_DIR` (else `target`). Needs `rustc` on the `PATH`, run from `/` as the script did; when it
+    /// cannot be run or understood, exits 1 and removes nothing.
+    Prune,
 }
 
 #[derive(Args)]
@@ -223,6 +256,20 @@ fn main() -> ExitCode {
             Err(Kind::Usage)
         }
         Some(Step::Recover(step)) => return ExitCode::from(recover::recover(&mut recover::Real::new(step.command.clone()))),
+        Some(Step::Host(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with host: it only reads the machine");
+            Err(Kind::Usage)
+        }
+        Some(Step::Host(step)) => {
+            return host::run(match &step.command {
+                HostCommand::Status => host::Action::Status,
+                HostCommand::Enabled => host::Action::Enabled,
+                HostCommand::Env => host::Action::Env,
+                HostCommand::CargoConfig => host::Action::CargoConfig,
+                HostCommand::Preflight { gb } => host::Action::Preflight(gb.clone()),
+                HostCommand::Prune => host::Action::Prune,
+            });
+        }
         None => run(&cli, Instant::now()),
     };
     match result {

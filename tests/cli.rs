@@ -2222,6 +2222,250 @@ echo "cargo $*" >>"$CALLS"
     }
 }
 
+/// `ci-setup host`: `low-disk.test.sh`'s cases, with the host's numbers given by `RB_LOW_DISK_*`
+/// on the command (a roomy host by default, as the shell `ld()` had it).
+mod host {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    const GIB_KIB: u64 = 1024 * 1024;
+    const HOST_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+    const FOREIGN: &str = "x86_64-pc-windows-msvc";
+
+    fn gib(n: u64) -> String {
+        (n * GIB_KIB).to_string()
+    }
+
+    fn host_target(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("host-{name}-{}", std::process::id())).join("target")
+    }
+
+    fn host_command(target: &Path, vars: &[(&str, String)]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        for name in [
+            "RB_LOW_DISK",
+            "RB_LOW_DISK_FREE_GB",
+            "RB_LOW_DISK_RAM_GB",
+            "RB_MIN_FREE_GB",
+            "CARGO_BUILD_JOBS",
+            "RB_LOW_DISK_FREE_KB",
+            "RB_LOW_DISK_MEM_KB",
+            "RB_LOW_DISK_NPROC",
+            "RB_LOW_DISK_CGROUP_ROOT",
+            "RB_LOW_DISK_CGROUP_SELF",
+            "CARGO_TARGET_DIR",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .env("RB_LOW_DISK_FREE_KB", gib(100))
+            .env("RB_LOW_DISK_MEM_KB", gib(16))
+            .env("RB_LOW_DISK_NPROC", "4")
+            .env("CARGO_TARGET_DIR", target)
+            .stdin(Stdio::null());
+        for (name, value) in vars {
+            command.env(name, value);
+        }
+        command
+    }
+
+    fn host_run(target: &Path, vars: &[(&str, String)], args: &[&str]) -> std::process::Output {
+        host_command(target, vars).args(args).output().expect("run ci-setup")
+    }
+
+    fn host_stdout(out: &std::process::Output) -> String {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn host_stderr(out: &std::process::Output) -> String {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    #[test]
+    fn host_status_reports_low_disk_low_ram_and_roomy() {
+        let target = host_target("status");
+        let out = host_run(&target, &[("RB_LOW_DISK_FREE_KB", gib(9))], &["host", "status"]);
+        assert_eq!(out.status.code(), Some(0), "{}", host_stderr(&out));
+        let text = host_stdout(&out);
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("low-disk mode: on (9.0 GB free, under 20)"), "{text}");
+        assert!(text.contains(&format!("free disk: 9.0 GB at {}", target.display())), "{text}");
+        assert!(text.contains("RAM: 16.0 GB, 4 CPUs"), "{text}");
+        assert!(text.contains("build jobs: 4"), "{text}");
+
+        let out = host_run(&target, &[("RB_LOW_DISK_MEM_KB", "3984588".to_owned())], &["host", "status"]);
+        assert_eq!(host_stdout(&out).lines().next(), Some("low-disk mode: on (3.8 GB RAM, under 8)"));
+
+        let out = host_run(&target, &[], &["host", "status"]);
+        let text = host_stdout(&out);
+        assert_eq!(text.lines().next(), Some("low-disk mode: off (100.0 GB free, 16.0 GB RAM)"), "{text}");
+        assert!(!text.contains("build jobs:"), "{text}");
+    }
+
+    #[test]
+    fn host_enabled_exit_codes() {
+        let target = host_target("enabled");
+        for (vars, code) in [
+            (vec![("RB_LOW_DISK", "1".to_owned())], 0),
+            (vec![("RB_LOW_DISK", "0".to_owned()), ("RB_LOW_DISK_MEM_KB", gib(1))], 1),
+            (vec![], 1),
+            (vec![("RB_LOW_DISK_FREE_KB", gib(9)), ("RB_LOW_DISK_FREE_GB", "5".to_owned())], 1),
+            (vec![("RB_LOW_DISK_RAM_GB", "32".to_owned())], 0),
+        ] {
+            let out = host_run(&target, &vars, &["host", "enabled"]);
+            assert_eq!(out.status.code(), Some(code), "{vars:?}: {}", host_stderr(&out));
+            assert!(out.stdout.is_empty(), "enabled prints nothing");
+        }
+    }
+
+    #[test]
+    fn host_env_and_cargo_config_lines() {
+        let target = host_target("env");
+        let out = host_run(&target, &[("RB_LOW_DISK_MEM_KB", gib(4))], &["host", "env"]);
+        assert_eq!(out.status.code(), Some(0), "{}", host_stderr(&out));
+        assert_eq!(
+            host_stdout(&out),
+            "export RB_LOW_DISK=1\nexport CARGO_INCREMENTAL=0\nexport CARGO_PROFILE_DEV_DEBUG=0\nexport CARGO_BUILD_JOBS=2\n"
+        );
+        let out = host_run(&target, &[], &["host", "env"]);
+        assert_eq!(host_stdout(&out), "export RB_LOW_DISK=0\n");
+
+        let out = host_run(&target, &[("RB_LOW_DISK_MEM_KB", gib(4))], &["host", "cargo-config"]);
+        assert_eq!(host_stdout(&out), "[build]\nincremental = false\njobs = 2\n[profile.dev]\ndebug = 0\n");
+        // Jobs are computed whether the mode is on or off.
+        let out = host_run(&target, &[], &["host", "cargo-config"]);
+        assert_eq!(host_stdout(&out), "[build]\nincremental = false\njobs = 4\n[profile.dev]\ndebug = 0\n");
+    }
+
+    #[test]
+    fn host_bad_env_is_usage_and_prints_no_export() {
+        let target = host_target("bad-env");
+        for (name, value) in
+            [("RB_LOW_DISK", "yes"), ("RB_LOW_DISK_MEM_KB", "-1"), ("CARGO_BUILD_JOBS", "2;rm"), ("RB_LOW_DISK_FREE_GB", "1e3")]
+        {
+            let out = host_run(&target, &[(name, value.to_owned())], &["host", "env"]);
+            assert_eq!(out.status.code(), Some(2), "{name}={value}: {}", host_stderr(&out));
+            assert!(!host_stdout(&out).contains("export"), "{name}={value}");
+            assert!(host_stderr(&out).contains(name), "{name}={value}: {}", host_stderr(&out));
+        }
+    }
+
+    #[test]
+    fn host_preflight_needs() {
+        let target = host_target("preflight");
+        let out = host_run(&target, &[("RB_LOW_DISK_FREE_KB", gib(2))], &["host", "preflight"]);
+        assert_eq!(out.status.code(), Some(1), "{}", host_stderr(&out));
+        let err = host_stderr(&out);
+        assert!(err.starts_with("low-disk: 2.0 GB free, need 3 "), "{err}");
+        assert!(err.contains(&format!("(at {}). Free space with `ci-setup host prune`", target.display())), "{err}");
+
+        let out = host_run(&target, &[("RB_LOW_DISK_FREE_KB", gib(4))], &["host", "preflight"]);
+        assert_eq!(out.status.code(), Some(0), "{}", host_stderr(&out));
+        assert_eq!(host_stdout(&out), "low-disk: 4.0 GB free, need 3\n");
+
+        let out = host_run(&target, &[("RB_LOW_DISK", "0".to_owned()), ("RB_LOW_DISK_FREE_KB", gib(4))], &["host", "preflight"]);
+        assert_eq!(out.status.code(), Some(1), "{}", host_stderr(&out));
+        assert!(host_stderr(&out).starts_with("low-disk: 4.0 GB free, need 6 "));
+
+        let out = host_run(&target, &[("RB_LOW_DISK_FREE_KB", gib(4)), ("RB_MIN_FREE_GB", "4".to_owned())], &["host", "preflight"]);
+        assert_eq!(out.status.code(), Some(0), "{}", host_stderr(&out));
+
+        let out = host_run(&target, &[], &["host", "preflight", "200"]);
+        assert_eq!(out.status.code(), Some(1), "{}", host_stderr(&out));
+        assert!(host_stderr(&out).starts_with("low-disk: 100.0 GB free, need 200 "));
+
+        let out = host_run(&target, &[], &["host", "preflight", "x"]);
+        assert_eq!(out.status.code(), Some(2), "{}", host_stderr(&out));
+    }
+
+    #[test]
+    fn host_with_tool_is_refused() {
+        let target = host_target("tool");
+        let mut command = host_command(&target, &[]);
+        command.args(["--tools-file", "tools.json", "--tool", "repo-rules", "host", "status"]);
+        let out = command.output().expect("run ci-setup");
+        assert_eq!(out.status.code(), Some(2), "{}", host_stderr(&out));
+        let err = host_stderr(&out);
+        assert!(err.contains("--tool") && err.contains("host"), "{err}");
+    }
+
+    #[test]
+    fn host_prune_removes_incremental_and_foreign_triples() {
+        let job = Job::new("host-prune");
+        let target = job.dir.join("target");
+        for dir in [
+            "debug/incremental/a",
+            "debug/.fingerprint",
+            "debug/deps",
+            "ci/incremental",
+            "release/incremental",
+            &format!("{FOREIGN}/debug/incremental"),
+            &format!("{FOREIGN}/debug/deps"),
+            &format!("{HOST_TRIPLE}/debug/incremental"),
+            &format!("{HOST_TRIPLE}/debug/deps"),
+            "my-own-profile/.fingerprint",
+            "llvm-cov-target/debug/.fingerprint",
+            "llvm-cov-target/debug/deps",
+        ] {
+            fs::create_dir_all(target.join(dir)).expect("mkdir");
+            fs::write(target.join(dir).join("marker"), "built").expect("write");
+        }
+        let prune = |job: &Job, target: &Path| {
+            let mut command = job.command(&["host", "prune"]);
+            command.env("CARGO_TARGET_DIR", target).env("RB_LOW_DISK_FREE_KB", gib(100));
+            command.stdin(Stdio::null()).output().expect("run ci-setup")
+        };
+
+        // A rustc that cannot answer: exit 1, and nothing removed.
+        job.program("rustc", "echo no rustc >&2; exit 1");
+        let out = prune(&job, &target);
+        assert_eq!(out.status.code(), Some(1), "{}", host_stderr(&out));
+        assert!(target.join("debug/incremental").is_dir(), "a failed rustc removed something");
+
+        job.program(
+            "rustc",
+            &format!(
+                "if [ \"$1\" = \"-vV\" ]; then printf 'rustc 1.99.1\\nhost: {HOST_TRIPLE}\\nrelease: 1.99.1\\n'; \
+                 elif [ \"$1\" = \"--print\" ]; then printf '{HOST_TRIPLE}\\n{FOREIGN}\\naarch64-apple-darwin\\n'; fi"
+            ),
+        );
+        let out = prune(&job, &target);
+        assert_eq!(out.status.code(), Some(0), "{}", host_stderr(&out));
+        let text = host_stdout(&out);
+        assert!(text.contains(&format!("low-disk: removing {}", target.join("debug/incremental").display())), "{text}");
+        assert!(text.contains(&format!("low-disk: removing {}", target.join(FOREIGN).display())), "{text}");
+        assert!(text.trim_end().ends_with("low-disk: 0.0 GB freed"), "{text}");
+        for gone in [
+            "debug/incremental".to_owned(),
+            "ci/incremental".to_owned(),
+            "release/incremental".to_owned(),
+            FOREIGN.to_owned(),
+            format!("{HOST_TRIPLE}/debug/incremental"),
+        ] {
+            assert!(!target.join(&gone).exists(), "prune leaves {gone}");
+        }
+        for kept in [
+            "debug/deps".to_owned(),
+            "debug/.fingerprint".to_owned(),
+            format!("{HOST_TRIPLE}/debug/deps"),
+            "my-own-profile".to_owned(),
+            "llvm-cov-target/debug/deps".to_owned(),
+        ] {
+            assert!(target.join(&kept).is_dir(), "prune removed {kept}");
+        }
+
+        let out = prune(&job, &target);
+        assert_eq!(out.status.code(), Some(0), "{}", host_stderr(&out));
+        assert_eq!(host_stdout(&out).trim(), "low-disk: nothing to prune");
+
+        fs::remove_dir_all(&target).expect("remove the target");
+        let out = prune(&job, &target);
+        assert_eq!(out.status.code(), Some(0), "{}", host_stderr(&out));
+        assert_eq!(host_stdout(&out).trim(), format!("low-disk: nothing to prune (no {})", target.display()));
+    }
+}
+
 #[test]
 fn license_is_one_choice_everywhere() {
     let root = env!("CARGO_MANIFEST_DIR");
