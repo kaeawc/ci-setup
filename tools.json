@@ -18,11 +18,11 @@
       }
     },
     "one-unit": {
-      "version": "0.3.0",
+      "version": "0.3.1",
       "sha256": {
-        "x86_64-unknown-linux-musl": "0f93b60dbc661aad7ab359e4f7d4f477a5cf7dccc122eb5701efdacaa71a5574",
-        "aarch64-unknown-linux-musl": "d99485d8d7cb21094869ffa7cfea180f2250e7a8f1be90e729549d26e9cbf67e",
-        "aarch64-apple-darwin": "b829a67b2eaeec9061c93078e26a12142c5276910428a57062d5e7033e969525"
+        "x86_64-unknown-linux-musl": "c4721afd1a0a9f0e562f2c7fe9dde9ce65fe4f3415fe2383314a322dee507eae",
+        "aarch64-unknown-linux-musl": "27fea01f3f11185e254cb17c909b9b43078e17f1cd77e56713e6d0867544e056",
+        "aarch64-apple-darwin": "056282acb1555c503c387c192227c423ead112961256126f21993bba84dc2af1"
       }
     },
     "release-plan": {
