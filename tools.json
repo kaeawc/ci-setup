@@ -18,27 +18,27 @@
       }
     },
     "one-unit": {
-      "version": "0.2.0",
+      "version": "0.3.0",
       "sha256": {
-        "x86_64-unknown-linux-musl": "698b2e3704491ddc87b9c5c1cef091bd36b85ef1f51199a83853b6b2735e35bf",
-        "aarch64-unknown-linux-musl": "1e69d81c418c90a48c09158bfbe76b3c379c646b7f87531fbf99d1dd0bbe46ec",
-        "aarch64-apple-darwin": "1f13fe70537d6ef61a739347beb174094bae4c83a088a138c24eddeb79dd158c"
+        "x86_64-unknown-linux-musl": "0f93b60dbc661aad7ab359e4f7d4f477a5cf7dccc122eb5701efdacaa71a5574",
+        "aarch64-unknown-linux-musl": "d99485d8d7cb21094869ffa7cfea180f2250e7a8f1be90e729549d26e9cbf67e",
+        "aarch64-apple-darwin": "b829a67b2eaeec9061c93078e26a12142c5276910428a57062d5e7033e969525"
       }
     },
     "release-plan": {
-      "version": "0.3.0",
+      "version": "0.4.2",
       "sha256": {
-        "x86_64-unknown-linux-musl": "9be3d4a18256ed3ecc0104519587e268ec2cbe8d86de0bd3e4facb558eff0399",
-        "aarch64-unknown-linux-musl": "a8926c6f77576b4ac1ec2b73860c5e084fa7e79031bc8c7f329b695faf0054d3",
-        "aarch64-apple-darwin": "37fb14c563af683da4584efa429bf636602f13f6d1a5de4d13a60b52a0ad794d"
+        "x86_64-unknown-linux-musl": "629ffb31861f2a57bab33a67fe37dee8b9f3fa29b9834fc022b8474cf89e852c",
+        "aarch64-unknown-linux-musl": "b4387f9b044634a20aaf879a3d4d6bf3a603f6d145f426163216588982d5f187",
+        "aarch64-apple-darwin": "2819addb70625443f272f4ae1dd25833379702d6cedde3bc98d657ff1f69205f"
       }
     },
     "repo-rules": {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "sha256": {
-        "x86_64-unknown-linux-musl": "135c6b4ac2f2259aa7c38ecf63c64f6c6be1165672cdca8b7705a201e1c8cb68",
-        "aarch64-unknown-linux-musl": "b5799a512dfdaacb8b32b5d034ab665529fcf1cd0d04f29deaeae0394f7ffd5c",
-        "aarch64-apple-darwin": "1267e02e357532a09d7ca46c65b28d972ad8b78d56a5c42fd00df6cd7ec0744c"
+        "x86_64-unknown-linux-musl": "f93a8a5fde6be32ed47d503aafeb5038a031a5727ec5cb8b711dd9b17d9d0fd7",
+        "aarch64-unknown-linux-musl": "ca625a60bb13587eda9ee9b7006db4dbb3493160f436c73d65a30a5e0cc1e477",
+        "aarch64-apple-darwin": "ba51132afa110ab8d93781e504226084cae80b2954ec4d4f3a7e56c64e0b780a"
       }
     }
   }
