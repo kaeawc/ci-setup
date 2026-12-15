@@ -163,6 +163,28 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   `target` was 220 MB, then 393 MB, then 275 MB, of which `incremental`, which `prune` leaves, is 90 MB. The next build
   compiled nothing.
 
+## The workspace members' cache
+
+`ci-setup workspace-cache` keeps the workspace crates' build artifacts in an entry of their own, per main
+commit, so a job that restores the dependencies — saved once per `Cargo.lock` — does not rebuild every member
+even when it changed one. It replaces rust-build's `scripts/ci/workspace-cache.sh`.
+
+- `workspace-cache pack <dir>` stores, in `<dir>/ws.tar`, each member's unit directories (`build/<package>/<16 hex>/`)
+  from every profile directory (`target/<profile>/` and `target/<triple>/<profile>/`), with sub-second mtimes in
+  pax headers, and writes the index's file list, less the worktree's edited files, to `<dir>/files`. No artifacts
+  is exit 1. A member is named exactly, as `cargo metadata --no-deps` names it.
+- `workspace-cache unpack <dir>` extracts the entry into the target dir (`$CARGO_TARGET_DIR`, else `target`) and
+  dates each tracked file whose content is the entry's to 2000-01-01, leaving changed and new files at the
+  checkout's time, so cargo rebuilds only what they feed. A symlinked tracked file is not dated: its own times
+  cannot be set, and leaving it new is the safe direction. With no entry, or when a manifest, the lockfile,
+  `.cargo/` or `rust-toolchain.toml` differs from the entry's commit, it extracts and dates nothing and exits 0:
+  the workspace builds in full.
+- `workspace-cache trim` removes the members' artifacts and everything else that is not a profile's dependencies
+  (uplifted binaries, `examples/`, `incremental/`, lock files, and what tests, docs or tools wrote), so the
+  dependencies' entry is saved clean. No target dir is exit 0; a failed `cargo metadata` is 1 and removes nothing.
+
+Exit codes are the step's own: 0 done, 1 an operational failure, 2 bad usage (including `--tool`, which it refuses).
+
 ## Small machines: the low-disk mode
 
 `ci-setup host` is the port of rust-build's `scripts/low-disk.sh`, with the same environment names, so a repository

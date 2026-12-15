@@ -16,6 +16,7 @@ mod say;
 mod target;
 mod tools;
 mod unpack;
+mod workspace;
 
 use std::env;
 use std::ffi::OsString;
@@ -53,7 +54,7 @@ use unpack::Stage;
                   error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
                   unpacked. After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With \
                   --cache-failure warn, 5, 6 and 7 are a warning and 0. `recover` exits with its command's status. \
-                  `host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when rustc cannot be run."
+                  `host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when rustc cannot be run. `workspace-cache` is 1 on an operational failure and 2 on bad usage."
 )]
 struct Cli {
     /// The full commit id to check out [default: the run's]
@@ -104,6 +105,38 @@ enum Step {
     /// The low-disk, low-memory mode for small machines: tells whether it is on, prints its settings, checks the free
     /// disk, or removes `incremental/` dirs and other triples' output. The port of rust-build's `low-disk.sh`.
     Host(Host),
+    /// The workspace members' build artifacts, cached per main commit: `pack` stores them and the
+    /// checkout's file list in a directory, `unpack` restores them and dates the unchanged sources
+    /// old, and `trim` removes them and all else but the dependencies from `target`. The port of
+    /// rust-build's `workspace-cache.sh`.
+    WorkspaceCache(WorkspaceCache),
+}
+
+#[derive(Args)]
+struct WorkspaceCache {
+    #[command(subcommand)]
+    command: WorkspaceCacheCommand,
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCacheCommand {
+    /// Packs the members' unit directories from every profile of the target dir into DIR, with the
+    /// index's file list (less the worktree's edited files) beside them.
+    Pack {
+        /// The directory to pack into: `ws.tar` and `files` are written in it.
+        #[arg(value_name = "DIR")]
+        dir: PathBuf,
+    },
+    /// Restores a packed entry into the target dir and dates the unchanged tracked files old, or
+    /// nothing when there is no entry or a manifest, the lockfile, `.cargo/` or the toolchain changed.
+    Unpack {
+        /// The directory a `pack` wrote.
+        #[arg(value_name = "DIR")]
+        dir: PathBuf,
+    },
+    /// Removes the members' artifacts, and everything else in the target dir that is not a
+    /// profile's dependencies, so the dependencies' entry is saved clean.
+    Trim,
 }
 
 #[derive(Args)]
@@ -259,6 +292,17 @@ fn main() -> ExitCode {
         Some(Step::Host(_)) if !cli.tool.is_empty() => {
             say::log("--tool does not go with host: it only reads the machine");
             Err(Kind::Usage)
+        }
+        Some(Step::WorkspaceCache(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with workspace-cache: it only packs, unpacks and trims");
+            Err(Kind::Usage)
+        }
+        Some(Step::WorkspaceCache(step)) => {
+            return workspace::run(match &step.command {
+                WorkspaceCacheCommand::Pack { dir } => workspace::Action::Pack(dir.clone()),
+                WorkspaceCacheCommand::Unpack { dir } => workspace::Action::Unpack(dir.clone()),
+                WorkspaceCacheCommand::Trim => workspace::Action::Trim,
+            });
         }
         Some(Step::Host(step)) => {
             return host::run(match &step.command {
