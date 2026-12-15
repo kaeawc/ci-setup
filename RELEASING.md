@@ -11,9 +11,10 @@ them there (`.claude/skills/new-tool/`) and copy them to all the tools with `rel
 alone.
 
 The workflow reads GitHub and writes to it; [release-plan](https://github.com/tinkworks/release-plan) makes its
-decisions, at the version `main`'s `ci/tools.txt` pins (0.4.0 or later): `lock` what to do about a lock, `pick`
-which commit to release, `bump` the version `main` moves to, and, in `ci.yml`, `scope` whether the bump pull
-request only moves versions. Its README says exactly what each one answers.
+decisions, at the version `main`'s `ci/tools.txt` pins (0.4.4 or later): `gather` the lock, tag and CI facts
+from GitHub, `lock` what to do about a lock, `pick` which commit to release, `bump --open-pr` the version `main`
+moves to and its pull request, `publish-crate` the crates.io trusted-publishing step, and, in `ci.yml`, `scope`
+whether the bump pull request only moves versions. Its README says exactly what each one answers.
 
 ## Who decides
 
@@ -53,7 +54,7 @@ already higher.
 4. **It builds** the three archives, and the crate from its package.
 5. **It tags C** `v<version>`, with the App's token, then makes the GitHub release. The tag is annotated
    `release: run <id>`: on GitHub a job can push a tag and still fail, so only the tag says which run released a
-   version, and a later run asks it. A tool with an action (a `binary.json`, pinned by `ci-setup pin`) tags C's
+   version, and a later run asks it. A tool with an action (a `binary.json` and `scripts/pin-binary.sh`) tags C's
    pinning child instead: C with only `binary.json` changed to this version and the archives' checksums, which
    can't be in the tree they are built from. Whoever pins `@v<version>` runs that release's binary.
 6. **It publishes the crate** on crates.io. A version that is already there is skipped.
@@ -130,7 +131,7 @@ Once, by the owner:
 3. Add a tag ruleset for `v*` that refuses moving or deleting a tag, and lets the App create one. The release
    makes annotated tags; don't tag a version by hand.
 4. Add an environment called `crates-io` that only `main` can use.
-5. Pin release-plan 0.4.0 or later in `ci/tools.txt` (`releases.py pin`).
+5. Pin release-plan 0.4.4 or later in `ci/tools.txt` (`releases.py pin`).
 6. Optional: the repository variables `RELEASE_MAX_COMMITS` (10) and `RELEASE_MAX_HOURS` (24).
 7. Merge the release files with version 0.1.0 and dispatch Release. It makes the GitHub release, and only warns
    about crates.io: trusted publishing can't create a crate.
