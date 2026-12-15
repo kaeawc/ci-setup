@@ -8,6 +8,7 @@ mod failure;
 mod gitdir;
 mod github;
 mod host;
+mod pin;
 mod place;
 mod plan;
 mod prune;
@@ -54,7 +55,7 @@ use unpack::Stage;
                   error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
                   unpacked. After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With \
                   --cache-failure warn, 5, 6 and 7 are a warning and 0. `recover` exits with its command's status. \
-                  `host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when rustc cannot be run. `workspace-cache` is 1 on an operational failure and 2 on bad usage."
+                  `host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when rustc cannot be run. `workspace-cache` is 1 on an operational failure and 2 on bad usage. `pin` is 1 on any failure and 2 on bad usage."
 )]
 struct Cli {
     /// The full commit id to check out [default: the run's]
@@ -110,6 +111,24 @@ enum Step {
     /// old, and `trim` removes them and all else but the dependencies from `target`. The port of
     /// rust-build's `workspace-cache.sh`.
     WorkspaceCache(WorkspaceCache),
+    /// Makes the release's pinning commit with the git data API (or reuses the tag's, if the tag exists
+    /// already and is on that commit): the release commit's child whose tree changes only `binary.json`, to
+    /// this version and the SHA-256s of the archives in the dist directory. Writes `sha=<commit>` to
+    /// `$GITHUB_OUTPUT`. The port of `scripts/pin-binary.sh` and `scripts/pin.js`.
+    Pin(Pin),
+}
+
+#[derive(Args)]
+struct Pin {
+    /// The version being released, without the `v`.
+    #[arg(value_name = "VERSION")]
+    version: String,
+    /// The release commit the pinning commit's parent is.
+    #[arg(value_name = "RELEASE")]
+    release: String,
+    /// The directory holding the built archives' `.sha256` files.
+    #[arg(value_name = "DIST")]
+    dist: PathBuf,
 }
 
 #[derive(Args)]
@@ -297,6 +316,11 @@ fn main() -> ExitCode {
             say::log("--tool does not go with workspace-cache: it only packs, unpacks and trims");
             Err(Kind::Usage)
         }
+        Some(Step::Pin(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with pin: it only makes the pinning commit");
+            Err(Kind::Usage)
+        }
+        Some(Step::Pin(step)) => return pin::run(&step.version, &step.release, &step.dist),
         Some(Step::WorkspaceCache(step)) => {
             return workspace::run(match &step.command {
                 WorkspaceCacheCommand::Pack { dir } => workspace::Action::Pack(dir.clone()),

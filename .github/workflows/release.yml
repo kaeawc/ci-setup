@@ -417,9 +417,9 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo package --locked
 
-  # The tag, then the GitHub release. A tool with an action (binary.json and scripts/pin-binary.sh) tags C's
-  # pinning child instead: C with only binary.json changed to this version's checksums, which can't be in the
-  # tree they are built from. The tag is made with the App's token, which the tag ruleset allows.
+  # The tag, then the GitHub release. A tool with an action (binary.json) tags C's pinning child instead:
+  # C with only binary.json changed to this version's checksums, which can't be in the tree they are built
+  # from. The tag is made with the App's token, which the tag ruleset allows.
   release:
     needs: [pick, build, package]
     if: needs.pick.outputs.dry == 'false'
@@ -448,19 +448,22 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      # Optional. scripts/pin-binary.sh makes the pinning commit (or reuses the tag's, if the tag exists already)
+      # Optional. The built ci-setup makes the pinning commit (or reuses the tag's, if the tag exists already)
       # and writes sha=<commit> to $GITHUB_OUTPUT. It writes into a file of its own here, so the sha is checked
       # before it becomes this step's output: a tool with an action never tags C itself.
       - id: pin
         run: |
           set -euo pipefail
-          if [[ -f binary.json && -f scripts/pin-binary.sh ]]; then
+          if [[ -f binary.json ]]; then
             out="$RUNNER_TEMP/pin-output"
             : >"$out"
-            GITHUB_OUTPUT=$out scripts/pin-binary.sh "$VERSION" "$C" dist | tee "$RUNNER_TEMP/pin-stdout"
+            bindir="$RUNNER_TEMP/pin-bin"
+            mkdir -p "$bindir"
+            tar -xzf "dist/ci-setup-x86_64-unknown-linux-musl-v$VERSION.tar.gz" -C "$bindir"
+            GITHUB_OUTPUT=$out "$bindir/ci-setup" pin "$VERSION" "$C" dist | tee "$RUNNER_TEMP/pin-stdout"
             sha=$(sed -n 's/^sha=//p' "$out" "$RUNNER_TEMP/pin-stdout" | tail -1)
             if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::scripts/pin-binary.sh gave no sha=<pinning commit> (got '${sha}'): not tagging C without its binary.json"
+              echo "::error::ci-setup pin gave no sha=<pinning commit> (got '${sha}'): not tagging C without its binary.json"
               exit 1
             fi
             echo "sha=$sha" >>"$GITHUB_OUTPUT"

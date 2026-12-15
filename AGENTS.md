@@ -26,6 +26,8 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   removal of every `incremental/` dir and each known triple's output but the host's, found with `rustc` run from `/`.
 - `src/recover.rs`: `ci-setup recover`: the broken-cache table, the stderr matcher and the run, fix, retry loop, all
   pure; `Real` alone runs the step and removes paths, only inside the target dir and never through a symlink.
+- `src/pin.rs`: `ci-setup pin`: the release run's pinning commit, made with the git data API, and the checks on a
+  tag that exists already. The port of `scripts/pin-binary.sh` and `scripts/pin.js`.
 - `src/tools.rs`: `--tool`: a sibling tool that `tools.json` pins, downloaded, checked against its SHA-256, unpacked by
   the system's `tar` and moved in place under its name. A tool's failure is never only a warning.
 - `src/workspace.rs`: `ci-setup workspace-cache`: the workspace members' build artifacts packed per main commit
@@ -38,7 +40,6 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   sibling tools' versions and SHA-256s that this release names.
 - `tests/cli.rs`, `tests/fake/`: the built binary and the action against a fake GitHub on this machine. Needs git
   and node.
-- `scripts/pin-binary.sh`, `scripts/pin.js`: the release run's pinning commit, and the checks on a tag that exists already.
 - `scripts/pinned-binary.sh`, `ci/tools.txt`, `ci/tools.sha256`: the released release-plan that the Release workflow
   and ci.yml's `scope` job run.
 - `scripts/bench.py`: times it against the same work one after another, from a server on this machine.
@@ -83,7 +84,7 @@ next version. Do it without asking once the version is ready and has proven its 
 release-plan that `ci/tools.txt` pins (`scripts/pinned-binary.sh`), never the one in the tree.
 
 Here the release run makes the tag's commit: a child of the released commit C that changes only `binary.json` (the
-version and the three SHA-256s), made with the git data API by `scripts/pin-binary.sh`, and the `release` job tags
+version and the three SHA-256s), made with the git data API by `ci-setup pin`, and the `release` job tags
 it `v<version>` (annotated `release: run <run id>`) right before `gh release create --verify-tag`, so no tag exists
 without its files. Users pin the tag's commit, and Dependabot's update runs that release. Nothing is pushed to
 `main`, no ruleset has a bypass, no tag ever moves. A rerun reuses an existing tag only if the commit it is on has the

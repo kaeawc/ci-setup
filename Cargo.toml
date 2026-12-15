@@ -15,8 +15,10 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 ring = { version = "0.17", default-features = false, features = ["alloc"] }
 # Only to give ureq the ring provider: ureq's own `rustls` feature brings aws-lc.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# The cache service speaks JSON; `Value` is enough, so no serde derive.
-serde_json = { version = "1", default-features = false, features = ["std"] }
+# The cache service speaks JSON; `Value` is enough, so no serde derive. `preserve_order` (indexmap)
+# because binary.json's key order is content: the pinning commit's blob is hashed into git tree ids, and
+# the order must survive a parse/stringify round trip as it did in the JS it replaces.
+serde_json = { version = "1", default-features = false, features = ["std", "preserve_order"] }
 tar = { version = "0.4.46", default-features = false }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 zstd = { version = "0.14", default-features = false }
