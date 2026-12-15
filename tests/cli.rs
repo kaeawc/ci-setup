@@ -1299,6 +1299,295 @@ mod prune {
             assert_eq!(out.status.code(), Some(9), "{}", String::from_utf8_lossy(&out.stderr));
         }
     }
+
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    /// 2020-01-01 for everything, 2021-01-01 for the stamp, as in `target-cap.test.sh`.
+    const CAP_OLD: u64 = 1_577_836_800;
+    const CAP_AT: u64 = 1_609_459_200;
+
+    fn cap_time(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn cap_set_time(path: &Path, time: SystemTime) {
+        let file = fs::File::open(path).expect("open");
+        file.set_times(std::fs::FileTimes::new().set_modified(time)).expect("set times");
+    }
+
+    fn cap_collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        out.push(dir.to_owned());
+        if fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            for entry in fs::read_dir(dir).expect("read") {
+                cap_collect(&entry.expect("entry").path(), out);
+            }
+        }
+    }
+
+    /// The fake target of `target-cap.test.sh`: one crate's incremental dir untouched, one touched; a
+    /// cross triple not built, one built; a doc dir. Returns its root and the target dir in it.
+    fn cap_tree(name: &str) -> (PathBuf, PathBuf) {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-cap-{name}-{}", std::process::id()));
+        drop(fs::remove_dir_all(&root));
+        let target = root.join("target");
+        let blob = |path: &Path, kib: usize| {
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, vec![0_u8; kib * 1024]).expect("write");
+        };
+        blob(&target.join("CACHEDIR.TAG"), 0);
+        fs::write(target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").expect("write");
+        blob(&target.join("debug/incremental/old_crate-1/blob"), 3072);
+        blob(&target.join("debug/incremental/new_crate-2/blob"), 1024);
+        blob(&target.join(format!("debug/build/new_crate/{A}/out/libnew_crate.rlib")), 512);
+        fs::create_dir_all(target.join(format!("debug/build/new_crate/{A}/fingerprint"))).expect("mkdir");
+        blob(&target.join(format!("wasm32-unknown-unknown/debug/build/x/{A}/out/libx.rlib")), 2048);
+        fs::create_dir_all(target.join(format!("wasm32-unknown-unknown/debug/build/x/{A}/fingerprint"))).expect("mkdir");
+        blob(&target.join(format!("aarch64-apple-darwin/ci/build/y/{A}/out/liby.rlib")), 512);
+        fs::create_dir_all(target.join(format!("aarch64-apple-darwin/ci/build/y/{A}/fingerprint"))).expect("mkdir");
+        blob(&target.join("doc/index.html"), 4);
+        let mut all = Vec::new();
+        cap_collect(&target, &mut all);
+        for path in &all {
+            cap_set_time(path, cap_time(CAP_OLD));
+        }
+        let stamp = target.join(".target-cap-stamp");
+        fs::write(&stamp, []).expect("write");
+        cap_set_time(&stamp, cap_time(CAP_AT));
+        cap_set_time(&target.join("debug/incremental/new_crate-2"), SystemTime::now());
+        cap_set_time(&target.join(format!("aarch64-apple-darwin/ci/build/y/{A}/out/liby.rlib")), SystemTime::now());
+        (root, target)
+    }
+
+    fn cap_run(root: &Path, target: &Path, args: &[&str]) -> std::process::Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        command.arg("prune").arg("--target-dir").arg(target).args(args).current_dir(root);
+        command.stdin(Stdio::null()).output().expect("run ci-setup")
+    }
+
+    fn cap_said(out: &std::process::Output) -> String {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    #[test]
+    fn cap_under_the_cap_removes_nothing() {
+        let (root, target) = cap_tree("under");
+        let out = cap_run(&root, &target, &["--cap", "64M"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("under the cap"), "{}", cap_said(&out));
+        assert!(target.join("debug/incremental/old_crate-1").exists() && target.join("wasm32-unknown-unknown").exists());
+    }
+
+    /// The done criterion: over by less than the untouched incremental state, only that goes.
+    #[test]
+    fn cap_removes_only_the_untouched_incremental_crate() {
+        let (root, target) = cap_tree("untouched-inc");
+        let out = cap_run(&root, &target, &["--cap", "5M"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("removed 1 incremental dirs"), "{}", cap_said(&out));
+        assert!(!cap_said(&out).contains("emptying"), "{}", cap_said(&out));
+        assert!(!target.join("debug/incremental/old_crate-1").exists(), "the untouched crate's dir goes");
+        assert!(target.join("debug/incremental/new_crate-2").exists(), "the touched crate's dir stays");
+        assert!(target.join("wasm32-unknown-unknown").exists(), "no triple goes");
+        assert!(target.join(format!("debug/build/new_crate/{A}/out/libnew_crate.rlib")).exists(), "nothing else goes");
+        assert!(target.join("doc/index.html").exists(), "nothing else goes");
+    }
+
+    #[test]
+    fn cap_then_removes_all_incremental() {
+        let (root, target) = cap_tree("all-inc");
+        let out = cap_run(&root, &target, &["--cap", "3584K"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("removed 1 incremental/ dirs, this job's too"), "{}", cap_said(&out));
+        assert!(!cap_said(&out).contains("emptying"), "{}", cap_said(&out));
+        assert!(!target.join("debug/incremental").exists(), "all of incremental/ goes");
+        assert!(target.join("wasm32-unknown-unknown").exists() && target.join("aarch64-apple-darwin").exists());
+        assert!(target.join(format!("debug/build/new_crate/{A}/out/libnew_crate.rlib")).exists());
+        assert!(target.join("doc/index.html").exists());
+    }
+
+    #[test]
+    fn cap_then_removes_the_triple_this_job_did_not_build() {
+        let (root, target) = cap_tree("triples");
+        let out = cap_run(&root, &target, &["--cap", "2M"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(!cap_said(&out).contains("emptying"), "{}", cap_said(&out));
+        assert!(!target.join("wasm32-unknown-unknown").exists(), "the unbuilt triple goes");
+        assert!(target.join("aarch64-apple-darwin").exists(), "the built triple stays");
+        assert!(target.join("debug/build").exists() && target.join("doc").exists());
+    }
+
+    #[test]
+    fn cap_emptying_keeps_only_the_tag() {
+        let (root, target) = cap_tree("wipe");
+        let out = cap_run(&root, &target, &["--cap", "512K"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("emptying"), "{}", cap_said(&out));
+        let mut left: Vec<_> =
+            fs::read_dir(&target).expect("read").map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["CACHEDIR.TAG"]);
+    }
+
+    #[test]
+    fn cap_without_a_stamp_says_so_and_skips_what_needs_one() {
+        let (root, target) = cap_tree("no-stamp");
+        fs::remove_file(target.join(".target-cap-stamp")).expect("remove the stamp");
+        let out = cap_run(&root, &target, &["--cap", "5M"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("no stamp"), "{}", cap_said(&out));
+        assert!(!target.join("debug/incremental").exists(), "all of incremental/ goes");
+        assert!(target.join("wasm32-unknown-unknown").exists(), "no triple is told apart, so none goes");
+
+        let (root, target) = cap_tree("no-stamp-wipe");
+        fs::remove_file(target.join(".target-cap-stamp")).expect("remove the stamp");
+        let out = cap_run(&root, &target, &["--cap", "512K"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        let left: Vec<_> =
+            fs::read_dir(&target).expect("read").map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["CACHEDIR.TAG"], "still over after incremental/, so it empties");
+    }
+
+    #[test]
+    fn cap_stale_triples_prints_only_the_untouched_triple() {
+        let (root, target) = cap_tree("stale");
+        let out = cap_run(&root, &target, &["--stale-triples"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        let wasm = target.join("wasm32-unknown-unknown");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), wasm.display().to_string());
+        fs::remove_file(target.join(".target-cap-stamp")).expect("remove the stamp");
+        let out = cap_run(&root, &target, &["--stale-triples"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "no stamp, no stale triples");
+    }
+
+    #[test]
+    fn cap_without_a_tag_removes_nothing() {
+        let (root, target) = cap_tree("untagged");
+        fs::remove_file(target.join("CACHEDIR.TAG")).expect("remove the tag");
+        let out = cap_run(&root, &target, &["--cap", "1K"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("not touching"), "{}", cap_said(&out));
+        assert!(target.join("debug/incremental/old_crate-1").exists(), "a dir cargo didn't make is left alone");
+    }
+
+    #[test]
+    fn cap_never_removes_through_a_symlinked_target() {
+        let (root, target) = cap_tree("symlink");
+        let real = root.join("real");
+        fs::rename(&target, &real).expect("rename");
+        symlink(&real, &target).expect("symlink");
+        let out = cap_run(&root, &target, &["--cap", "1K"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("not touching"), "{}", cap_said(&out));
+        assert!(real.join("debug/incremental/old_crate-1").exists(), "nothing goes through the link");
+    }
+
+    #[test]
+    fn cap_missing_target_is_left_alone() {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-cap-missing-{}", std::process::id()));
+        drop(fs::remove_dir_all(&root));
+        fs::create_dir_all(&root).expect("mkdir");
+        let target = root.join("nowhere");
+        let out = cap_run(&root, &target, &["--cap", "1K"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("not touching"), "{}", cap_said(&out));
+        assert!(!target.exists(), "nothing was made");
+        let out = cap_run(&root, &target, &["--stale-triples"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(out.stdout.is_empty(), "nothing is stale in a missing dir");
+    }
+
+    #[test]
+    fn cap_stamp_creates_the_dir_and_the_stamp() {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("prune-cap-stamp-{}", std::process::id()));
+        drop(fs::remove_dir_all(&root));
+        fs::create_dir_all(&root).expect("mkdir");
+        let target = root.join("made/by/stamp");
+        let out = cap_run(&root, &target, &["--stamp"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(target.join(".target-cap-stamp").is_file(), "the stamp is made with its dir");
+        // A symlinked target is said so and stamped nowhere.
+        let link = root.join("link");
+        symlink(&target, &link).expect("symlink");
+        let before = fs::symlink_metadata(target.join(".target-cap-stamp")).expect("metadata").modified().expect("mtime");
+        let out = cap_run(&root, &link, &["--stamp"]);
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("a symlink"), "{}", cap_said(&out));
+        let after = fs::symlink_metadata(target.join(".target-cap-stamp")).expect("metadata").modified().expect("mtime");
+        assert_eq!(before, after, "the stamp through the link was not touched");
+    }
+
+    #[test]
+    fn cap_bad_sizes_are_usage_errors_and_remove_nothing() {
+        for (n, bad) in ["", "10T", "-5", "1.5G", "99999999999"].iter().enumerate() {
+            let (root, target) = cap_tree(&format!("bad{n}"));
+            let out = cap_run(&root, &target, &["--cap", bad]);
+            assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", cap_said(&out));
+            assert!(target.join("debug/incremental/old_crate-1").exists(), "{bad:?} removed something");
+            assert!(target.join("wasm32-unknown-unknown").exists(), "{bad:?} removed something");
+        }
+    }
+
+    #[test]
+    fn cap_modes_refuse_each_other_and_messages() {
+        let (root, target) = cap_tree("modes");
+        let file = root.join("m.json");
+        fs::write(&file, "{}\n").expect("write");
+        for (args, want) in [
+            (vec!["--cap", "5M", "--stamp"], 2),
+            (vec!["--stamp", "--stale-triples"], 2),
+            (vec!["--cap", "5M", "--profile-dir", "target/release"], 2),
+            (vec!["--stamp"], 0),
+        ] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+            let out = command
+                .arg("prune")
+                .arg("--target-dir")
+                .arg(&target)
+                .args(&args)
+                .current_dir(&root)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run ci-setup");
+            assert_eq!(out.status.code(), Some(want), "{args:?}: {}", cap_said(&out));
+        }
+        // Messages with a cap mode, and a bare --target-dir, are usage errors too.
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        let out = command
+            .arg("prune")
+            .arg("--target-dir")
+            .arg(&target)
+            .args(["--cap", "5M"])
+            .arg(&file)
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ci-setup");
+        assert_eq!(out.status.code(), Some(2), "messages with --cap: {}", cap_said(&out));
+        let out = cap_run(&root, &target, &[]);
+        assert_eq!(out.status.code(), Some(2), "--target-dir alone: {}", cap_said(&out));
+        let out = cap_run(&root, &target, &["--cap"]);
+        assert_eq!(out.status.code(), Some(2), "--cap with no size: {}", cap_said(&out));
+        assert!(target.join("debug/incremental/old_crate-1").exists(), "a refused call removed something");
+    }
+
+    #[test]
+    fn cap_defaults_to_cargo_target_dir() {
+        let (root, target) = cap_tree("default");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        let out = command
+            .arg("prune")
+            .args(["--cap", "64M"])
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", &target)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ci-setup");
+        assert_eq!(out.status.code(), Some(0), "{}", cap_said(&out));
+        assert!(cap_said(&out).contains("under the cap"), "{}", cap_said(&out));
+        assert!(target.join("debug/incremental/old_crate-1").exists());
+    }
 }
 
 /// `node scripts/pin.js`, which the release workflow runs with the API's answers saved as files.

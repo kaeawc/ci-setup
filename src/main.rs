@@ -1,5 +1,6 @@
 //! Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dependency cache, at the same time.
 
+mod cap;
 mod code;
 mod download;
 mod failure;
@@ -91,7 +92,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Step {
     /// Deletes from a profile's directory in `target` what the build doesn't use, so that an entry saved after a
-    /// `partial` hit doesn't keep the crates of older profiles, features and lockfiles.
+    /// `partial` hit doesn't keep the crates of older profiles, features and lockfiles. With `--cap`, keeps the whole
+    /// target dir under a size instead.
     Prune(Prune),
     /// Runs a cargo step. If it fails with a known broken-cache signature, applies that signature's narrow fix once and
     /// retries once. Exits with the command's status, or the retry's.
@@ -110,6 +112,22 @@ struct Prune {
     /// A profile's directory, such as `target/debug`. Repeatable: give those the job built.
     #[arg(long, value_name = "DIR", default_value = "target/debug")]
     profile_dir: Vec<PathBuf>,
+    /// Keep the target dir under this size: `N` KiB, or with a `K`, `M` or `G` suffix (powers of 1024), such as
+    /// `60G`. Removes, in order and stopping as soon as under it, each crate's `incremental/` dir not modified
+    /// since the `--stamp`, every `incremental/`, each `target/<triple>/` this job didn't build, and empties the
+    /// dir only if still over. The port of rust-build's `target-cap.sh enforce`.
+    #[arg(long, value_name = "SIZE")]
+    cap: Option<String>,
+    /// Mark this job's start in the target dir (`.target-cap-stamp`), so `--cap` can tell what it touched and built.
+    #[arg(long)]
+    stamp: bool,
+    /// Print the target triple dirs untouched since the `--stamp`, one per line.
+    #[arg(long = "stale-triples")]
+    stale_triples: bool,
+    /// The target dir for `--cap`, `--stamp` and `--stale-triples` [default: `$CARGO_TARGET_DIR`, else `target` at
+    /// the git root, else `./target`]. A relative dir is against the current directory.
+    #[arg(long, value_name = "DIR")]
+    target_dir: Option<PathBuf>,
     /// What each cargo command of the job prints when run again with `--message-format=json`; `-` or none is
     /// stdin. A file is a command, and what any of them uses stays.
     #[arg(value_name = "MESSAGES")]
@@ -195,6 +213,9 @@ fn main() -> ExitCode {
 
 /// Reads every command's messages first, and deletes only when all of them and all directories were understood.
 fn prune_target(prune: &Prune) -> Result<(), Kind> {
+    if prune.cap.is_some() || prune.stamp || prune.stale_triples || prune.target_dir.is_some() {
+        return cap_mode(prune);
+    }
     let steps = || {
         let mut used = prune::Used::default();
         let stdin = [PathBuf::from("-")];
@@ -219,6 +240,53 @@ fn prune_target(prune: &Prune) -> Result<(), Kind> {
         say::log(&f.to_string());
         f.kind
     })
+}
+
+/// One of `--cap`, `--stamp` and `--stale-triples`, alone and with no messages and no `--profile-dir` of
+/// the caller's: alternatives to the messages prune, never with it. A bad `--cap` is found before anything
+/// is touched.
+fn cap_mode(prune: &Prune) -> Result<(), Kind> {
+    let refuse = |what: String| {
+        say::log(&what);
+        Kind::Usage
+    };
+    let modes = usize::from(prune.cap.is_some()) + usize::from(prune.stamp) + usize::from(prune.stale_triples);
+    if modes != 1 {
+        return Err(refuse("--cap, --stamp and --stale-triples are alternatives: give exactly one".to_owned()));
+    }
+    if !prune.messages.is_empty() {
+        return Err(refuse("--cap, --stamp and --stale-triples take no cargo messages".to_owned()));
+    }
+    if prune.profile_dir != vec![PathBuf::from("target/debug")] {
+        return Err(refuse("--profile-dir does not go with --cap, --stamp or --stale-triples".to_owned()));
+    }
+    let size = match &prune.cap {
+        Some(text) => match cap::parse_size(text) {
+            Some(size) => Some(size),
+            None => {
+                return Err(refuse(format!("--cap {text:?} is not a size: N KiB, or N with a K, M or G suffix (powers of 1024)")));
+            }
+        },
+        None => None,
+    };
+    let target = cap::resolve_target(prune.target_dir.as_deref());
+    let logged = |result: Result<(), Failure>| {
+        result.map_err(|f| {
+            say::log(&f.to_string());
+            f.kind
+        })
+    };
+    if prune.stamp {
+        return logged(cap::stamp(&target));
+    }
+    if prune.stale_triples {
+        cap::print_stale_triples(&target);
+        return Ok(());
+    }
+    match size {
+        Some(size) => logged(cap::enforce(&target, size)),
+        None => Err(refuse("--cap, --stamp and --stale-triples are alternatives: give exactly one".to_owned())),
+    }
 }
 
 /// Everything that can be wrong with the request is found before anything is touched.

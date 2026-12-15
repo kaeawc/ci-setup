@@ -136,11 +136,18 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
 - Every `build-finished` message of every file must be `success: true`, and each file needs one: a failed or cut-short
   command doesn't name every unit.
   A symlinked profile directory is refused, and a symlinked `deps`, `build` or `.fingerprint` is skipped.
-- Nothing else is touched: not `incremental`, not the registry and git caches, and not a name that isn't `name-hash`
+- With messages, nothing else is touched: not `incremental`, not the registry and git caches, and not a name that isn't `name-hash`
   with a lowercase 16-digit hash. If cargo changes how it names files, the entry stays larger or the next build compiles
   more, never wrong.
 - A command that printed no unit or didn't finish successfully, a file that can't be read, or a directory in which no entry has a hash from the
   messages is exit code 10, and nothing is deleted. A directory without `deps`, `build` and `.fingerprint` is 2.
+- For a persistent `target` dir kept between jobs, `prune` also takes rust-build's `target-cap.sh` modes, on their own
+  and with no messages: `--stamp` marks the job's start (`.target-cap-stamp` in the target dir), and `--cap <SIZE>`
+  (`N` KiB, or `N` with a `K`, `M` or `G` suffix, powers of 1024) keeps the dir under the cap by removing, in order
+  and stopping as soon as under it, each crate's `incremental/` dir untouched since the stamp, every `incremental/`,
+  each `target/<triple>/` the job didn't build, and only then everything but `CACHEDIR.TAG`.
+  `--stale-triples` prints those triples, one per line. `--target-dir` (default `$CARGO_TARGET_DIR`, else `target` at
+  the git root) says which dir; a missing, symlinked or untagged dir is left alone.
 - Measured on this repository (`cargo test --no-run`, then `codegen-units = 64` under `[profile.dev]` and again, then
   `cargo test --no-run --message-format=json > m.json && ci-setup prune m.json`; x86_64 Linux VM, 4 cores, 2026-12-13):
   `target` was 220 MB, then 393 MB, then 275 MB, of which `incremental`, which `prune` leaves, is 90 MB. The next build
