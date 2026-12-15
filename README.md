@@ -65,7 +65,7 @@ gh api repos/tinkworks/ci-setup/commits/v1.2.3 --jq .sha
 | Input | Default | |
 | --- | --- | --- |
 | `sha` | the run's commit | A full commit id. Not a branch: it could move halfway. |
-| `fetch-depth` | `1` | Commits of history. |
+| `fetch-depth` | `1` | Commits of history, without tags. `0` is all history and every tag, as for `actions/checkout`. |
 | `skip` | | `toolchain`, `deps` or both: leave them out. |
 | `tools` | | Sibling tools to get, names separated by spaces or newlines: [the sibling tools](#the-sibling-tools). |
 | `toolchain-prefix` | `toolchain-OS-ARCH-` | The key, up to the hash of `rust-toolchain.toml`, which is added. |

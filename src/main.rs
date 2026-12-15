@@ -53,8 +53,8 @@ struct Cli {
     /// The full commit id to check out [default: the run's]
     #[arg(long)]
     sha: Option<String>,
-    /// How many commits of history to fetch.
-    #[arg(long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..))]
+    /// How many commits of history to fetch. 0 means all history and every tag.
+    #[arg(long, default_value = "1")]
     fetch_depth: u32,
     /// Leave a part out. Repeatable.
     #[arg(long, value_name = "PART")]

@@ -51,18 +51,13 @@ impl Code<'_> {
         self.git(&["config", "remote.origin.url", &url])?;
         self.git(&["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"])?;
         // git says nothing while it unpacks fewer objects than this limit, however large they are.
-        let fetch = [
-            "-c",
-            "fetch.unpackLimit=1",
-            "fetch",
-            "--progress",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--no-auto-maintenance",
-            &depth,
-            "origin",
-            self.sha,
-        ];
+        let mut fetch = vec!["-c", "fetch.unpackLimit=1", "fetch", "--progress", "--no-recurse-submodules", "--no-auto-maintenance"];
+        // As actions/checkout: a depth of 0 is all history and every tag, 1 or more is shallow with no tags.
+        if self.depth == 0 {
+            fetch.extend(["origin", self.sha, "+refs/tags/*:refs/tags/*"]);
+        } else {
+            fetch.extend(["--no-tags", &depth, "origin", self.sha]);
+        }
         let lock = gitdir::dirs(self.workspace).pop().unwrap_or_default().join("shallow.lock");
         let fetched = with_retries(|| {
             let not_ours = lock.exists();
