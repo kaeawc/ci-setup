@@ -1448,3 +1448,268 @@ fn a_tag_that_exists_is_found_and_peeled_to_its_commit() {
     fs::write(tag_file, tag_object("v1.2.3", "tag", &sha)).expect("write");
     assert!(pin(&["peel", "1.2.3", tag_file]).2.contains("is on tag"));
 }
+
+/// `ci-setup recover`: recover.test.sh's cases, against a stand-in step and a stand-in cargo that record what they were
+/// asked to do.
+mod recover {
+    use super::*;
+    use std::io::{BufRead as _, BufReader};
+    use std::path::PathBuf;
+    use std::process::{Output, Stdio};
+
+    /// What the step fails with while `err` exists, the calls it and cargo made, and the target dir.
+    struct Bench {
+        dir: PathBuf,
+        target: PathBuf,
+    }
+
+    const STEP: &str = r#"#!/usr/bin/env bash
+echo "step" >>"$CALLS"
+if [[ -e "$STEP_ERR" ]]; then
+  cat "$STEP_ERR" >&2
+  [[ -n "${STEP_AGAIN:-}" ]] || rm "$STEP_ERR"
+  exit 101
+fi
+echo built
+"#;
+
+    /// The package is `demo-core`; its crate, `demo_core`.
+    const CARGO: &str = r#"#!/usr/bin/env bash
+echo "cargo $*" >>"$CALLS"
+[[ "$*" != *"-p demo_core" ]]
+"#;
+
+    impl Bench {
+        fn new(name: &str) -> Self {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("recover-{name}-{}", std::process::id()));
+            drop(fs::remove_dir_all(&dir));
+            let target = dir.join("target");
+            for path in [
+                "bin",
+                "target/debug/incremental/demo_core-1",
+                "target/x86_64-unknown-linux-gnu/ci/incremental",
+                "target/debug/deps",
+                "target/doc/trait.impl",
+                "outside/incremental",
+            ] {
+                fs::create_dir_all(dir.join(path)).expect("mkdir");
+            }
+            for (path, text) in [("bin/cargo", CARGO), ("step", STEP)] {
+                fs::write(dir.join(path), text).expect("write");
+                fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
+            Self { dir, target }
+        }
+
+        fn command(&self, stderr: Option<&str>, again: bool, target: &Path, args: &[&str]) -> Command {
+            let err = self.dir.join("err");
+            match stderr {
+                Some(text) => fs::write(&err, format!("{text}\n")).expect("write"),
+                None => drop(fs::remove_file(&err)),
+            }
+            fs::write(self.dir.join("calls"), "").expect("write");
+            let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").expect("PATH"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+            command.args(["recover", "--"]).arg(self.dir.join("step")).args(args).current_dir(&self.dir).stdin(Stdio::null());
+            command.env("PATH", path).env("CALLS", self.dir.join("calls")).env("STEP_ERR", err).env("CARGO_TARGET_DIR", target);
+            if again {
+                command.env("STEP_AGAIN", "1");
+            }
+            command
+        }
+
+        /// Fails once with `stderr` (every time when `again`), then passes.
+        fn step(&self, stderr: Option<&str>, again: bool, args: &[&str]) -> Output {
+            self.command(stderr, again, &self.target, args).output().expect("run ci-setup")
+        }
+
+        fn calls(&self) -> String {
+            fs::read_to_string(self.dir.join("calls")).expect("calls")
+        }
+    }
+
+    fn text(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    const E0460: &str = "error[E0460]: found possibly newer version of crate `serde` which `demo_core` depends on";
+
+    #[test]
+    fn stale_crate_cleans_each_crate_and_retries_once() {
+        let bench = Bench::new("stale");
+        let out = bench.step(Some(E0460), false, &[]);
+        let said = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        assert_eq!(text(&out.stdout), "built\n", "the retry's stdout");
+        assert_eq!(bench.calls(), "step\ncargo clean -p serde\ncargo clean -p demo_core\ncargo clean -p demo-core\nstep\n");
+        assert!(said.contains("recover: stale-crate: retrying once"), "{said}");
+        assert!(said.contains("E0460"), "the step's own stderr is still shown: {said}");
+    }
+
+    #[test]
+    fn stale_crate_cleans_in_the_steps_profile() {
+        let bench = Bench::new("profile");
+        for (args, want) in [
+            (&["clippy", "--all-targets", "--profile", "ci", "--", "-D", "warnings"][..], "cargo clean --profile ci -p serde"),
+            (&["nextest", "run", "--cargo-profile", "ci", "--profile", "nextest-ci"], "cargo clean --profile ci -p serde"),
+            (&["build", "--release"], "cargo clean --profile release -p serde"),
+            (&["clippy", "--", "--profile", "not-cargo"], "cargo clean -p serde"),
+        ] {
+            let out = bench.step(Some(E0460), false, args);
+            assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out.stderr));
+            assert_eq!(bench.calls().lines().nth(1), Some(want), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn incremental_removes_every_incremental_dir_and_nothing_else() {
+        let bench = Bench::new("incremental");
+        let out = bench.step(Some("thread 'rustc' panicked at compiler/rustc_incremental/src/persist/save.rs"), false, &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert!(!bench.target.join("debug/incremental").exists());
+        assert!(!bench.target.join("x86_64-unknown-linux-gnu/ci/incremental").exists());
+        assert!(bench.target.join("debug/deps").is_dir() && bench.target.join("doc").is_dir(), "removed more than incremental/");
+        assert!(bench.dir.join("outside/incremental").is_dir(), "touched a dir outside the target dir");
+        assert_eq!(bench.calls(), "step\nstep\n", "one retry");
+    }
+
+    #[test]
+    fn doc_removes_doc_and_with_none_left_does_not_retry() {
+        let bench = Bench::new("doc");
+        let out = bench.step(Some(r#"error: invalid template: "/w/target/doc/trait.impl/x.js""#), false, &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert!(!bench.target.join("doc").exists() && bench.target.join("debug/deps").is_dir(), "target/doc removed, nothing else");
+
+        let out = bench.step(Some("error: invalid template"), false, &[]);
+        assert_eq!(out.status.code(), Some(101), "the step's failure");
+        assert_eq!(bench.calls(), "step\n", "no retry");
+    }
+
+    #[test]
+    fn a_missing_target_is_named_never_cleaned_or_retried() {
+        let bench = Bench::new("missing-target");
+        let err = "error[E0463]: can't find crate for `core`\n  = note: the `wasm32-unknown-unknown` target may not be installed";
+        let out = bench.step(Some(err), true, &[]);
+        assert_eq!(out.status.code(), Some(101), "the step's own status");
+        assert_eq!(bench.calls(), "step\n", "ran only once, cleaned nothing");
+        let said = text(&out.stderr);
+        assert!(said.contains("rustup target add wasm32-unknown-unknown"), "{said}");
+    }
+
+    #[test]
+    fn a_lock_is_reported_and_left() {
+        let bench = Bench::new("lock");
+        fs::write(bench.target.join("debug/.cargo-lock"), "").expect("write");
+        let out = bench.step(Some("    Blocking waiting for file lock on build directory"), true, &[]);
+        assert_eq!(out.status.code(), Some(101));
+        assert_eq!(bench.calls(), "step\n");
+        assert!(bench.target.join("debug/.cargo-lock").exists(), "the lock is left in place");
+        assert!(text(&out.stderr).contains("not retrying"), "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn an_ordinary_failure_is_untouched() {
+        let bench = Bench::new("ordinary");
+        let out = bench.step(Some("error[E0308]: mismatched types"), true, &[]);
+        assert_eq!(out.status.code(), Some(101));
+        assert_eq!(bench.calls(), "step\n");
+        assert_eq!(text(&out.stderr), "error[E0308]: mismatched types\n", "says nothing of its own");
+
+        // Any status, and both streams, byte for byte.
+        let script = bench.dir.join("fails");
+        fs::write(&script, "#!/bin/sh\nprintf 'out\\0\\377' && printf 'test failed\\r\\npartial' >&2\nexit 42\n").expect("write");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let out = Command::new(env!("CARGO_BIN_EXE_ci-setup")).arg("recover").arg(&script).output().expect("run");
+        assert_eq!(out.status.code(), Some(42));
+        assert_eq!(out.stdout, b"out\0\xff");
+        assert_eq!(out.stderr, b"test failed\r\npartial");
+    }
+
+    #[test]
+    fn a_passing_step_runs_once() {
+        let bench = Bench::new("passes");
+        let out = bench.step(None, false, &[]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(text(&out.stdout), "built\n");
+        assert_eq!(bench.calls(), "step\n");
+        assert_eq!(text(&out.stderr), "", "nothing of its own");
+    }
+
+    #[test]
+    fn a_full_disk_retries_only_when_pruning_freed_space() {
+        let bench = Bench::new("no-space");
+        fs::create_dir_all(bench.target.join("ci/incremental/big")).expect("mkdir");
+        fs::write(bench.target.join("ci/incremental/big/blob"), vec![0; 2 << 20]).expect("write");
+        let out = bench.step(Some("error: failed to write x: No space left on device (os error 28)"), false, &[]);
+        assert_eq!(out.status.code(), Some(0), "freed some: {}", text(&out.stderr));
+        assert!(!bench.target.join("ci/incremental").exists(), "incremental/ pruned");
+
+        let out = bench.step(Some("error: No space left on device"), true, &[]);
+        assert_eq!(out.status.code(), Some(101), "nothing to free");
+        assert_eq!(bench.calls(), "step\n", "no retry");
+
+        // With target-cap.sh's stamp from the job's setup, a cross target the job didn't build is pruned too.
+        fs::create_dir_all(bench.target.join("wasm32-unknown-unknown/debug/.fingerprint")).expect("mkdir");
+        fs::write(bench.target.join("wasm32-unknown-unknown/debug/blob"), vec![0; 2 << 20]).expect("write");
+        let touch = Command::new("find").arg(&bench.target).args(["-exec", "touch", "-t", "202001010000", "{}", "+"]).status();
+        assert!(touch.expect("find").success());
+        let stamp = bench.target.join(".target-cap-stamp");
+        assert!(Command::new("touch").args(["-t", "202101010000"]).arg(&stamp).status().expect("touch").success());
+        let out = bench.step(Some("error: No space left on device"), false, &[]);
+        assert_eq!(out.status.code(), Some(0), "stale triple: {}", text(&out.stderr));
+        assert!(!bench.target.join("wasm32-unknown-unknown").exists(), "the unbuilt triple removed");
+        assert!(bench.target.join("debug/deps").is_dir(), "nothing else");
+    }
+
+    #[test]
+    fn never_removes_through_a_symlinked_target_dir() {
+        let bench = Bench::new("symlink");
+        fs::create_dir_all(bench.dir.join("real/debug/incremental")).expect("mkdir");
+        symlink(bench.dir.join("real"), bench.dir.join("link")).expect("symlink");
+        let err = "thread 'rustc' panicked at compiler/rustc_incremental/x";
+        let out = bench.command(Some(err), true, &bench.dir.join("link"), &[]).output().expect("run");
+        assert_eq!(out.status.code(), Some(101));
+        assert!(bench.dir.join("real/debug/incremental").is_dir(), "removed through the link");
+        assert_eq!(bench.calls(), "step\n");
+    }
+
+    #[test]
+    fn stderr_streams_while_the_step_runs() {
+        let bench = Bench::new("streams");
+        let go = bench.dir.join("go");
+        let script = bench.dir.join("waits");
+        // Bounded, so that a recover that holds stderr back fails the test instead of hanging it.
+        let text = format!(
+            "#!/bin/sh\necho started >&2\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n[ -e '{}' ]\n",
+            go.display(),
+            go.display()
+        );
+        fs::write(&script, text).expect("write");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut child =
+            Command::new(env!("CARGO_BIN_EXE_ci-setup")).arg("recover").arg(&script).stderr(Stdio::piped()).spawn().expect("run");
+        let mut line = String::new();
+        BufReader::new(child.stderr.take().expect("stderr")).read_line(&mut line).expect("read");
+        assert_eq!(line, "started\n");
+        fs::write(&go, "").expect("write");
+        assert_eq!(child.wait().expect("wait").code(), Some(0), "the line came before the step ended");
+    }
+
+    #[test]
+    fn a_command_that_cannot_run_is_127() {
+        let out =
+            Command::new(env!("CARGO_BIN_EXE_ci-setup")).args(["recover", "--", "/nonexistent/cargo", "build"]).output().expect("run");
+        assert_eq!(out.status.code(), Some(127), "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn recover_needs_a_command_and_no_tool() {
+        let out = Command::new(env!("CARGO_BIN_EXE_ci-setup")).arg("recover").output().expect("run");
+        assert_eq!(out.status.code(), Some(2));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        command.args(["--tools-file", "tools.json", "--tool", "repo-rules", "recover", "--", "true"]);
+        let out = command.output().expect("run");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(text(&out.stderr).contains("--tool"), "{}", text(&out.stderr));
+    }
+}
