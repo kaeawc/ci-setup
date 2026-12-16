@@ -1668,6 +1668,33 @@ mod prune {
     }
 
     #[test]
+    fn caches_no_budget_reports_and_deletes_without_a_budget_exit() {
+        // 22 GiB total: over both the default 8 GiB and GitHub's 10 GB eviction line.
+        let mut rows = budget_rows();
+        rows[0].size = 10 * GIB; // id 11, the stale copy of its group
+        rows[1].size = 10 * GIB; // id 12, the newest of its group
+        let job = caches_job("caches-no-budget", rows.clone());
+        let out = caches_command(&job, &["prune", "--caches", "--no-budget"]);
+        assert_eq!(out.status.code(), Some(0), "{}", caches_said(&out));
+        let said = caches_said(&out);
+        assert!(said.contains("Actions cache: 22.00 GB (no budget)"), "{said}");
+        assert!(!said.contains("::error::"), "{said}");
+        assert!(job.deleted_caches().is_empty(), "a report without --delete deletes nothing");
+
+        // --delete with the default 8 GiB budget fails while still over it after pruning; --no-budget does not.
+        let out = caches_command(&job, &["prune", "--caches", "--delete"]);
+        assert_eq!(out.status.code(), Some(1), "{}", caches_said(&out));
+        assert_eq!(job.deleted_caches(), [11]);
+        job.caches(rows);
+        let out = caches_command(&job, &["prune", "--caches", "--delete", "--no-budget"]);
+        assert_eq!(out.status.code(), Some(0), "{}", caches_said(&out));
+        assert_eq!(job.deleted_caches(), [11]);
+        let said = caches_said(&out);
+        assert!(said.contains("Actions cache: 22.00 GB (no budget)"), "{said}");
+        assert!(!said.contains("::error::"), "{said}");
+    }
+
+    #[test]
     fn caches_stale_prints_only_the_superseded_id() {
         let job = caches_job("caches-stale", budget_rows());
         let out = caches_command(&job, &["prune", "--caches", "--stale"]);
@@ -1717,7 +1744,10 @@ mod prune {
             vec!["prune", "--stale"],
             vec!["prune", "--budget", "5"],
             vec!["prune", "--caches", "--budget", "8GB"],
+            vec!["prune", "--caches", "--no-budget", "--budget", "5"],
+            vec!["prune", "--no-budget"],
             vec!["prune", "--caches", "--stale", "--budget", "5"],
+            vec!["prune", "--caches", "--stale", "--no-budget"],
             vec!["prune", "--caches", "--stale", "--delete"],
         ] {
             let out = caches_command(&job, &args);

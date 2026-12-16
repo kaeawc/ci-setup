@@ -153,11 +153,13 @@ with is the job's to say. It puts the binary it ran on the `PATH` of the later s
   trailing `-again` and its last segment of more than 7 lowercase hex digits, and a `deps-` key also without its
   40-hex lockfile segment, per ref: the newest copy of a group stays and the older ones are stale, warned about in
   the report (which also lands, without its `::` lines, in `$GITHUB_STEP_SUMMARY`). Over the budget is exit code 1.
-  `--stale` prints the stale ids, one per line, and nothing else. `--delete` deletes the stale ones after the
-  report, stops at the first failure (5, saying how many went first), and is 1 only if still over the budget once
-  they are gone. It reads `GITHUB_REPOSITORY`, `GITHUB_API_URL` (default `https://api.github.com`) and optionally
-  `GH_TOKEN` or else `GITHUB_TOKEN`, and lists every page before deleting anything. It takes the place of the messages prune and of
-  the cap modes: together they are usage errors.
+  `--no-budget` leaves the budget check out: the report names the total as `Actions cache: X GB (no budget)`, with no
+  `::error::` line and never exit 1 for it. `--stale` prints the stale ids, one per line, and nothing else. `--delete`
+  deletes the stale ones after the report, stops at the first failure (5, saying how many went first), and is 1 only
+  if still over the budget once they are gone (never with `--no-budget`). It reads `GITHUB_REPOSITORY`,
+  `GITHUB_API_URL` (default `https://api.github.com`) and optionally `GH_TOKEN` or else `GITHUB_TOKEN`, and lists every
+  page before deleting anything. It takes the place of the messages prune and of the cap modes: together they are
+  usage errors, as are `--no-budget` with `--budget`, and `--stale` with either.
 - Measured on this repository (`cargo test --no-run`, then `codegen-units = 64` under `[profile.dev]` and again, then
   `cargo test --no-run --message-format=json > m.json && ci-setup prune m.json`; x86_64 Linux VM, 4 cores, 2026-12-13):
   `target` was 220 MB, then 393 MB, then 275 MB, of which `incremental`, which `prune` leaves, is 90 MB. The next build
