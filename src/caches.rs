@@ -61,8 +61,9 @@ pub(crate) fn stale(entries: &[Entry]) -> Vec<u64> {
 }
 
 /// The script's report, and whether the total is over the budget. Groups are listed biggest
-/// first; a group holding more than one entry warns that its older ones are stale.
-pub(crate) fn report(entries: &[Entry], budget: u64) -> (String, bool) {
+/// first; a group holding more than one entry warns that its older ones are stale. No budget
+/// (`--no-budget`) names the total with no budget and is never over it.
+pub(crate) fn report(entries: &[Entry], budget: Option<u64>) -> (String, bool) {
     let total = entries.iter().fold(0_u64, |sum, entry| sum.saturating_add(entry.size));
     let mut groups: BTreeMap<(String, String), (usize, u64)> = BTreeMap::new();
     for entry in entries {
@@ -73,8 +74,11 @@ pub(crate) fn report(entries: &[Entry], budget: u64) -> (String, bool) {
     let mut listed: Vec<((String, String), (usize, u64))> = groups.iter().map(|(k, v)| (k.clone(), *v)).collect();
     listed.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut text =
-        format!("Actions cache: {} of {} budget\n\n| Group (ref) | Entries | Size |\n| --- | --- | --- |", gb(total), gb(budget));
+    let head = match budget {
+        Some(budget) => format!("Actions cache: {} of {} budget", gb(total), gb(budget)),
+        None => format!("Actions cache: {} (no budget)", gb(total)),
+    };
+    let mut text = format!("{head}\n\n| Group (ref) | Entries | Size |\n| --- | --- | --- |");
     for ((group, reference), (count, size)) in &listed {
         text.push_str(&format!("\n| {group} ({reference}) | {count} | {} |", gb(*size)));
     }
@@ -83,15 +87,17 @@ pub(crate) fn report(entries: &[Entry], budget: u64) -> (String, bool) {
             text.push_str(&format!("\n::warning::{group} ({reference}) holds {count} entries; the older ones are stale"));
         }
     }
-    let over = total > budget;
-    if over {
+    if let Some(budget) = budget
+        && total > budget
+    {
         text.push_str(&format!(
             "\n::error::the Actions cache holds {}, over its {} budget: GitHub evicts past 10 GB",
             gb(total),
             gb(budget)
         ));
+        return (text, true);
     }
-    (text, over)
+    (text, false)
 }
 
 #[expect(clippy::cast_precision_loss, reason = "the script divides bytes by 2^30 in a double and prints two decimals; so does this")]
@@ -185,7 +191,7 @@ mod tests {
     #[test]
     fn caches_budget_fixture_reports_and_picks_the_stale_one() {
         let entries = budget_list();
-        let (text, over) = report(&entries, DEFAULT_BUDGET);
+        let (text, over) = report(&entries, Some(DEFAULT_BUDGET));
         assert!(!over);
         assert!(text.starts_with("Actions cache: 6.00 GB of 8.00 GB budget\n"), "{text}");
         let row = "| v0-rust-test-Linux-x64-0a1b2c3d (refs/heads/main) | 2 | 4.00 GB |";
@@ -200,7 +206,7 @@ mod tests {
         // 16 differs from 13 only in its environment hash: live, not stale.
         assert_eq!(stale(&entries), [11]);
 
-        let (text, over) = report(&entries, 5 * G);
+        let (text, over) = report(&entries, Some(5 * G));
         assert!(over);
         assert!(text.contains("::error::the Actions cache holds 6.00 GB, over its 5.00 GB budget: GitHub evicts past 10 GB"), "{text}");
     }
@@ -212,6 +218,16 @@ mod tests {
         assert_eq!(stale.iter().copied().collect::<BTreeSet<_>>(), [21, 22, 23, 24].into_iter().collect::<BTreeSet<_>>());
         // Newest first within the group, as listed.
         assert_eq!(stale, [24, 23, 22, 21]);
+    }
+
+    #[test]
+    fn caches_no_budget_report_names_the_total_without_a_budget_or_error() {
+        let (text, over) = report(&budget_list(), None);
+        assert!(!over);
+        assert!(text.starts_with("Actions cache: 6.00 GB (no budget)\n"), "{text}");
+        assert!(text.contains("| v0-rust-test-Linux-x64-0a1b2c3d (refs/heads/main) | 2 | 4.00 GB |"), "{text}");
+        assert!(text.contains("::warning::"), "{text}");
+        assert!(!text.contains("::error::"), "{text}");
     }
 
     #[test]
@@ -234,7 +250,7 @@ mod tests {
     #[test]
     fn caches_empty_list_is_zero_and_nothing_stale() {
         assert_eq!(stale(&[]), Vec::<u64>::new());
-        let (text, over) = report(&[], DEFAULT_BUDGET);
+        let (text, over) = report(&[], Some(DEFAULT_BUDGET));
         assert!(!over);
         assert!(text.starts_with("Actions cache: 0.00 GB of 8.00 GB budget"), "{text}");
         assert!(text.contains("| Group (ref) | Entries | Size |"), "{text}");

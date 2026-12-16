@@ -49,7 +49,7 @@ use unpack::Stage;
     version,
     about,
     after_help = "Run it through the action: GitHub gives the cache service's address and token only to actions.\n\n\
-                  Exit codes: 0 ready (a cache that missed is named), 1 `prune --caches` over its budget or a failed `host` check, 2 bad usage, 3 git failed, 4 no \
+                  Exit codes: 0 ready (a cache that missed is named), 1 `prune --caches` over its budget (unless `--no-budget`) or a failed `host` check, 2 bad usage, 3 git failed, 4 no \
                   rust-toolchain.toml or Cargo.lock at the commit, 5 GitHub's API, the cache service or a download failed, \
                   6 a damaged archive, 7 an archive that names a path outside its own, 8 rustup failed, 9 a disk \
                   error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
@@ -230,6 +230,10 @@ struct Prune {
     /// The budget, in bytes: digits only. Only with `--caches` [default: 8 GiB].
     #[arg(long, value_name = "BYTES")]
     budget: Option<String>,
+    /// With `--caches`: leave the budget check out. The report names the total with no budget and
+    /// never exits 1 for it; `--delete` then exits 0 once the stale entries are gone. Not with `--budget`.
+    #[arg(long)]
+    no_budget: bool,
     /// With `--caches`: delete each superseded entry after reporting; exit 1 only if still over
     /// the budget once they are gone.
     #[arg(long)]
@@ -355,7 +359,7 @@ fn main() -> ExitCode {
 
 /// Reads every command's messages first, and deletes only when all of them and all directories were understood.
 fn prune_target(prune: &Prune) -> Result<(), Kind> {
-    if prune.caches || prune.delete || prune.stale || prune.budget.is_some() {
+    if prune.caches || prune.delete || prune.stale || prune.budget.is_some() || prune.no_budget {
         return caches_mode(prune);
     }
     if prune.cap.is_some() || prune.stamp || prune.stale_triples || prune.target_dir.is_some() {
@@ -397,10 +401,13 @@ fn caches_mode(prune: &Prune) -> Result<(), Kind> {
         Kind::Usage
     };
     if !prune.caches {
-        return Err(refuse("--delete, --stale and --budget go with --caches".to_owned()));
+        return Err(refuse("--delete, --stale, --budget and --no-budget go with --caches".to_owned()));
     }
-    if prune.stale && (prune.delete || prune.budget.is_some()) {
-        return Err(refuse("--stale takes neither --budget nor --delete".to_owned()));
+    if prune.stale && (prune.delete || prune.budget.is_some() || prune.no_budget) {
+        return Err(refuse("--stale takes none of --budget, --no-budget or --delete".to_owned()));
+    }
+    if prune.no_budget && prune.budget.is_some() {
+        return Err(refuse("--no-budget leaves the budget out: give at most one of --budget and --no-budget".to_owned()));
     }
     if prune.cap.is_some() || prune.stamp || prune.stale_triples || prune.target_dir.is_some() {
         return Err(refuse("--caches takes none of --cap, --stamp, --stale-triples or --target-dir".to_owned()));
@@ -411,13 +418,17 @@ fn caches_mode(prune: &Prune) -> Result<(), Kind> {
     if prune.profile_dir != vec![PathBuf::from("target/debug")] {
         return Err(refuse("--profile-dir does not go with --caches".to_owned()));
     }
-    let budget = match &prune.budget {
-        None => caches::DEFAULT_BUDGET,
-        Some(text) => {
-            let parsed = (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse::<u64>().ok()).flatten();
-            match parsed {
-                Some(budget) => budget,
-                None => return Err(refuse(format!("--budget {text:?} is not a number of bytes: digits only"))),
+    let budget = if prune.no_budget {
+        None
+    } else {
+        match &prune.budget {
+            None => Some(caches::DEFAULT_BUDGET),
+            Some(text) => {
+                let parsed = (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse::<u64>().ok()).flatten();
+                match parsed {
+                    Some(budget) => Some(budget),
+                    None => return Err(refuse(format!("--budget {text:?} is not a number of bytes: digits only"))),
+                }
             }
         }
     };
@@ -469,7 +480,7 @@ fn caches_mode(prune: &Prune) -> Result<(), Kind> {
     }
     say::log(&format!("cache-prune: {deleted} superseded entries deleted"));
     let total = entries.iter().fold(0_u64, |sum, entry| sum.saturating_add(entry.size));
-    if total.saturating_sub(freed) > budget { Err(Kind::Budget) } else { Ok(()) }
+    if budget.is_some_and(|budget| total.saturating_sub(freed) > budget) { Err(Kind::Budget) } else { Ok(()) }
 }
 
 #[expect(clippy::print_stdout, reason = "--caches prints the report, as cache-budget.sh did")]
