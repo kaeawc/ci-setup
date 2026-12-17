@@ -2992,6 +2992,653 @@ mod workspace {
     }
 }
 
+mod tools_cmd {
+    use super::*;
+    use std::process::{Output, Stdio};
+
+    fn repo_with(job: &Job, tools_txt: &str, sums: &str) -> std::path::PathBuf {
+        let repo = job.dir.join("tools-repo");
+        fs::create_dir_all(repo.join("ci")).expect("mkdir ci");
+        fs::write(repo.join("ci/tools.txt"), tools_txt).expect("write tools.txt");
+        fs::write(repo.join("ci/tools.sha256"), sums).expect("write tools.sha256");
+        repo
+    }
+
+    fn tools_at(job: &Job, repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let mut command = job.command(args);
+        command.current_dir(repo).stdin(Stdio::null());
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        command.output().expect("run ci-setup")
+    }
+
+    fn combined(out: &Output) -> String {
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+
+    fn archive_with(dir: &Path, name: &str, script: &str) -> Vec<u8> {
+        let stage = dir.join(format!("stage-{name}"));
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(&stage).expect("mkdir stage");
+        let path = stage.join(name);
+        fs::write(&path, script).expect("write tool");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let out = Command::new("tar").args(["-czf", "-", "-C"]).arg(&stage).arg(name).output().expect("run tar");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let _ = fs::remove_dir_all(&stage);
+        out.stdout
+    }
+
+    fn actionlint_archive_name(version: &str) -> &'static str {
+        match TARGET {
+            Some("x86_64-unknown-linux-musl") => Box::leak(format!("actionlint_{version}_linux_amd64.tar.gz").into_boxed_str()),
+            Some("aarch64-unknown-linux-musl") => Box::leak(format!("actionlint_{version}_linux_arm64.tar.gz").into_boxed_str()),
+            Some("aarch64-apple-darwin") => Box::leak(format!("actionlint_{version}_darwin_arm64.tar.gz").into_boxed_str()),
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn tools_reads_versions_and_prints_installer_arguments() {
+        let job = Job::new("tools-args");
+        let repo = repo_with(
+            &job,
+            "# a comment\nrelease-plan 0.4.4 -\nlock-rules 0.5.1\nrepo-rules 0.4.0 repo-rules-crate\nshellcheck 0.11.0 -\ntypos 1.53.0 typos-cli\nactionlint 1.7.12 -\n",
+            "",
+        );
+        let out = tools_at(&job, &repo, &["tools", "version", "release-plan"], &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0.4.4\n");
+
+        let out = tools_at(&job, &repo, &["tools", "version", "missing"], &[]);
+        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("missing is not in ci/tools.txt"), "{}", combined(&out));
+
+        let out = tools_at(&job, &repo, &["tools", "install-action", "lock-rules", "repo-rules"], &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "lock-rules@0.5.1,repo-rules@0.4.0\n");
+
+        let out = tools_at(&job, &repo, &["tools", "binstall", "release-plan", "lock-rules", "repo-rules", "typos"], &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "lock-rules@0.5.1 repo-rules-crate@0.4.0 typos-cli@1.53.0\n");
+
+        // install-missing leaves shellcheck out only when the shellcheck on PATH is the pinned one.
+        let shellcheck = job.dir.join("bin/shellcheck");
+        for (script, want) in [
+            ("echo 'version: 0.11.0'\n", "typos@1.53.0\n"),
+            ("echo 'version: 0.10.0'\n", "shellcheck@0.11.0,typos@1.53.0\n"),
+            ("exit 127\n", "shellcheck@0.11.0,typos@1.53.0\n"),
+        ] {
+            fs::write(&shellcheck, format!("#!/bin/sh\n{script}")).expect("write shellcheck");
+            fs::set_permissions(&shellcheck, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let out = tools_at(&job, &repo, &["tools", "install-missing", "shellcheck", "typos"], &[]);
+            assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{script}");
+        }
+    }
+
+    #[test]
+    fn tools_path_downloads_checks_and_caches_the_pinned_binary() {
+        let Some(target) = TARGET else { return };
+        let job = Job::new("tools-path");
+        let archive = tool_archive("repo-rules", "0.4.0");
+        let sum = sha256(&archive);
+        let archive_name = format!("repo-rules-{target}-v0.4.0.tar.gz");
+        let repo = repo_with(&job, "repo-rules 0.4.0 -\n", &format!("{sum}  {archive_name}\n"));
+        job.release(&format!("tinkworks/repo-rules/releases/download/v0.4.0/{archive_name}"), archive);
+        let pinned = job.dir.join("pinned");
+        let envs = [("GITHUB_SERVER_URL", job.releases()), ("PINNED_DIR", pinned.to_str().expect("utf8").to_owned())];
+        let env_refs = envs.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>();
+
+        let out = tools_at(&job, &repo, &["tools", "path", "tinkworks/repo-rules"], &env_refs);
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        let path = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        assert!(path.starts_with(&pinned), "{path:?}");
+        assert!(path.is_file() && fs::metadata(&path).expect("meta").permissions().mode() & 0o111 != 0, "{path:?}");
+        let ran = Command::new(&path).output().expect("run pinned tool");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "repo-rules 0.4.0\n");
+        // A bare name is the tinkworks release too, and the cached path is reused.
+        let out = tools_at(&job, &repo, &["tools", "path", "repo-rules"], &env_refs);
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), path.display().to_string());
+
+        // A wrong checksum, a missing checksum, a failed download and a bad archive each fail without a binary.
+        let bad_sum = "0".repeat(64);
+        let repo_bad = repo_with(&job, "lock-rules 0.5.1 -\n", &format!("{bad_sum}  lock-rules-{target}-v0.5.1.tar.gz\n"));
+        let archive = tool_archive("lock-rules", "0.5.1");
+        job.release(&format!("tinkworks/lock-rules/releases/download/v0.5.1/lock-rules-{target}-v0.5.1.tar.gz"), archive);
+        let empty = job.dir.join("pinned-bad");
+        let env_bad = [("GITHUB_SERVER_URL", job.releases()), ("PINNED_DIR", empty.to_str().expect("utf8").to_owned())];
+        let env_bad = env_bad.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>();
+        let out = tools_at(&job, &repo_bad, &["tools", "path", "tinkworks/lock-rules"], &env_bad);
+        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("SHA-256"), "{}", combined(&out));
+        assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+        assert!(!empty.exists() || fs::read_dir(&empty).expect("read pin dir").next().is_none());
+
+        let repo_no_sum = repo_with(&job, "one-unit 0.3.1 -\n", "");
+        let out = tools_at(&job, &repo_no_sum, &["tools", "path", "tinkworks/one-unit"], &env_bad);
+        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no SHA-256 for one-unit-"), "{}", combined(&out));
+
+        let repo_missing = repo_with(&job, "repo-rules 9.9.9 -\n", &format!("{bad_sum}  repo-rules-{target}-v9.9.9.tar.gz\n"));
+        let out = tools_at(&job, &repo_missing, &["tools", "path", "tinkworks/repo-rules"], &env_bad);
+        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("could not download"), "{}", combined(&out));
+
+        let bad_archive = b"not gzip".to_vec();
+        let bad_sum = sha256(&bad_archive);
+        let repo_tar = repo_with(&job, "one-unit 0.2.0 -\n", &format!("{bad_sum}  one-unit-{target}-v0.2.0.tar.gz\n"));
+        job.release(&format!("tinkworks/one-unit/releases/download/v0.2.0/one-unit-{target}-v0.2.0.tar.gz"), bad_archive);
+        let out = tools_at(&job, &repo_tar, &["tools", "path", "tinkworks/one-unit"], &env_bad);
+        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("tar"), "{}", combined(&out));
+    }
+
+    #[test]
+    fn tools_install_puts_the_binaries_on_the_github_path() {
+        let Some(target) = TARGET else { return };
+        let job = Job::new("tools-install");
+        let mut sums = String::new();
+        let rules = tool_archive("repo-rules", "0.4.0");
+        let rules_name = format!("repo-rules-{target}-v0.4.0.tar.gz");
+        sums.push_str(&format!("{}  {rules_name}\n", sha256(&rules)));
+        job.release(&format!("tinkworks/repo-rules/releases/download/v0.4.0/{rules_name}"), rules);
+        let lock = tool_archive("lock-rules", "0.5.1");
+        let lock_name = format!("lock-rules-{target}-v0.5.1.tar.gz");
+        sums.push_str(&format!("{}  {lock_name}\n", sha256(&lock)));
+        job.release(&format!("tinkworks/lock-rules/releases/download/v0.5.1/{lock_name}"), lock);
+        let actionlint = archive_with(&job.dir, "actionlint", "#!/bin/sh\necho 1.7.12\n");
+        let actionlint_name = actionlint_archive_name("1.7.12").to_owned();
+        assert_ne!(actionlint_name, "");
+        sums.push_str(&format!("{}  {actionlint_name}\n", sha256(&actionlint)));
+        job.release(&format!("rhysd/actionlint/releases/download/v1.7.12/{actionlint_name}"), actionlint);
+        let repo = repo_with(&job, "repo-rules 0.4.0 -\nlock-rules 0.5.1 -\nactionlint 1.7.12 -\n", &sums);
+
+        let out = tools_at(
+            &job,
+            &repo,
+            &["tools", "install", "repo-rules", "lock-rules", "actionlint"],
+            &[("GITHUB_SERVER_URL", job.releases().as_str())],
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "repo-rules 0.4.0\nlock-rules 0.5.1\nactionlint 1.7.12\n");
+        let added = job.path_additions();
+        let dir = Path::new(added.trim());
+        assert!(dir.is_absolute() && dir.starts_with(job.dir.join("temp")), "{added:?}");
+        for name in ["repo-rules", "lock-rules", "actionlint"] {
+            assert!(dir.join(name).is_file(), "{name} not in {dir:?}");
+        }
+        assert_eq!(later_step(&job, "repo-rules"), "repo-rules 0.4.0\n");
+        assert_eq!(later_step(&job, "lock-rules"), "lock-rules 0.5.1\n");
+
+        // An actionlint already at the pinned version is kept without downloading, even with a broken pin.
+        fs::write(repo.join("ci/tools.sha256"), format!("{}  {actionlint_name}\n", "0".repeat(64))).expect("write sums");
+        let out = tools_at(&job, &repo, &["tools", "install", "actionlint"], &[("GITHUB_SERVER_URL", job.releases().as_str())]);
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "actionlint 1.7.12\n");
+
+        // --dir installs elsewhere and adds that directory to GITHUB_PATH.
+        let custom = job.dir.join("custom-bin");
+        fs::write(repo.join("ci/tools.sha256"), &sums).expect("restore sums");
+        fs::remove_file(job.dir.join("path")).expect("remove path");
+        let out = tools_at(
+            &job,
+            &repo,
+            &["tools", "install", "--dir", custom.to_str().expect("utf8"), "repo-rules"],
+            &[("GITHUB_SERVER_URL", job.releases().as_str())],
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        assert!(custom.join("repo-rules").is_file());
+        assert_eq!(job.path_additions().trim(), custom.display().to_string());
+    }
+
+    #[test]
+    fn new_subcommands_refuse_the_tool_input() {
+        let job = Job::new("new-steps-tool-refusal");
+        for args in [
+            vec!["--tools-file", "tools.json", "--tool", "repo-rules", "tools", "version", "release-plan"],
+            vec!["--tools-file", "tools.json", "--tool", "repo-rules", "apt", "cargo"],
+            vec!["--tools-file", "tools.json", "--tool", "repo-rules", "services", "wait"],
+            vec!["--tools-file", "tools.json", "--tool", "repo-rules", "runner", "macos", "macos-latest"],
+        ] {
+            let out = job.command(&args).stdin(Stdio::null()).output().expect("run ci-setup");
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", combined(&out));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("--tool"), "{args:?}: {}", combined(&out));
+        }
+    }
+}
+
+mod apt_cmd {
+    use super::*;
+    use std::process::{Output, Stdio};
+
+    fn executable(path: &Path, text: &str) {
+        fs::write(path, text).expect("write program");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    fn apt_setup(job: &Job) {
+        executable(&job.dir.join("bin/sudo"), "#!/bin/sh\nexec \"$@\"\n");
+        executable(
+            &job.dir.join("bin/apt-get"),
+            r#"#!/usr/bin/env bash
+printf '%s|%s|%s\n' "${DEBIAN_FRONTEND:-}" "${NEEDRESTART_SUSPEND:-}" "$*" >>"$LOG"
+case "$*" in
+  *" update") exit "${UPDATE:-0}" ;;
+esac
+n=$(grep -c ' install ' "$LOG")
+read -ra seq <<<"${INSTALLS:-0}"
+i=$((n - 1)); ((i < ${#seq[@]})) || i=$((${#seq[@]} - 1))
+exit "${seq[$i]}"
+"#,
+        );
+    }
+
+    fn apt_run(job: &Job, marker: &Path, log: &Path, packages: &[&str], installs: &str, update: &str) -> Output {
+        let mut args = vec!["apt"];
+        args.extend(packages.iter());
+        job.command(&args)
+            .env("LOG", log)
+            .env("INSTALLS", installs)
+            .env("UPDATE", update)
+            .env("MAN_DB_AUTO_UPDATE", marker)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ci-setup")
+    }
+
+    fn calls(log: &Path) -> Vec<String> {
+        fs::read_to_string(log).unwrap_or_default().lines().map(ToOwned::to_owned).collect()
+    }
+
+    #[test]
+    fn apt_installs_fast_and_retries_after_the_image_index() {
+        let job = Job::new("apt-install");
+        apt_setup(&job);
+        let marker = job.dir.join("auto-update");
+        let log = job.dir.join("log");
+
+        fs::write(&marker, "").expect("marker");
+        let out = apt_run(&job, &marker, &log, &["pkg-a", "pkg-b"], "0", "100");
+        assert_eq!(out.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.starts_with("apt-install: pkg-a pkg-b in ") && said.ends_with(" s\n"), "{said}");
+        assert!(!marker.exists(), "the man-db marker file was not removed");
+        let first = calls(&log);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].starts_with("noninteractive|1|"), "{}", first[0]);
+        for flag in ["-qq", "Dpkg::Use-Pty=0", "Dpkg::Options::=--force-unsafe-io"] {
+            assert!(first[0].contains(flag), "missing {flag}: {}", first[0]);
+        }
+        assert!(first[0].contains(" install -y --no-install-recommends pkg-a pkg-b"), "{}", first[0]);
+
+        // A failing unrelated source: update exits non-zero, the retry install works.
+        fs::remove_file(&log).expect("clear log");
+        let out = apt_run(&job, &marker, &log, &["pkg-a"], "1 0", "100");
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+        let seen = calls(&log);
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(seen[0].contains(" install ") && seen[1].contains(" update") && seen[2].contains(" install "), "{seen:?}");
+
+        // A package that can't be found: both installs fail, so the step fails.
+        fs::remove_file(&log).expect("clear log");
+        let out = apt_run(&job, &marker, &log, &["pkg-a"], "1 1", "0");
+        assert_ne!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+        assert_eq!(calls(&log).len(), 3);
+
+        // The first install working means no update.
+        fs::remove_file(&log).expect("clear log");
+        let out = apt_run(&job, &marker, &log, &["pkg-a"], "0", "100");
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+        let seen = calls(&log);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(!seen[0].contains(" update"), "{seen:?}");
+
+        let out = job.command(&["apt"]).stdin(Stdio::null()).output().expect("run ci-setup");
+        assert_eq!(out.status.code(), Some(2), "no packages must be usage");
+    }
+}
+
+mod services_cmd {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const FAKE_DOCKER: &str = r#"#!/usr/bin/env bash
+t=$FAKE_DOCKER
+case $1 in
+  run)
+    name=$4
+    echo "$*" >"$t/args.$name"
+    while [[ ! -e "$t/go" ]]; do
+      [[ -d "$t" ]] || exit 1
+      sleep 0.05
+    done
+    echo "pulled $name"
+    exit "$(cat "$t/rc.$name" 2>/dev/null || echo 0)"
+    ;;
+  inspect) cat "$t/state.${4}" 2>/dev/null || echo running healthy ;;
+  rm) echo "$3" >>"$t/removed" ;;
+  logs) echo "log of $2" ;;
+  cp) echo "$3" >>"$t/copied" ;;
+  exec)
+    if [[ "${*: -1}" == "SHOW ssl" ]]; then cat "$t/ssl.$4" 2>/dev/null || echo on; fi
+    ;;
+esac
+"#;
+
+    struct Svc {
+        job: Job,
+        fake: std::path::PathBuf,
+        certs: std::path::PathBuf,
+    }
+
+    impl Svc {
+        fn new(name: &str) -> Self {
+            let job = Job::new(name);
+            let fake = job.dir.join("fake");
+            let certs = job.dir.join("certs");
+            fs::create_dir_all(&fake).and_then(|()| fs::create_dir_all(&certs)).expect("mkdir");
+            fs::write(job.dir.join("bin/docker"), FAKE_DOCKER).expect("write docker");
+            fs::set_permissions(job.dir.join("bin/docker"), fs::Permissions::from_mode(0o755)).expect("chmod docker");
+            fs::write(job.dir.join("bin/sleep"), "#!/bin/sh\nexit 0\n").expect("write sleep");
+            fs::set_permissions(job.dir.join("bin/sleep"), fs::Permissions::from_mode(0o755)).expect("chmod sleep");
+            Self { job, fake, certs }
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let mut command = self.job.command(args);
+            command
+                .env("FAKE_DOCKER", &self.fake)
+                .env("RUNNER_TEMP", &self.fake)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        }
+
+        fn reset(&self) {
+            if self.fake.exists() {
+                for entry in fs::read_dir(&self.fake).expect("read fake") {
+                    let path = entry.expect("entry").path();
+                    if path.is_dir() {
+                        let _ = fs::remove_dir_all(path);
+                    } else {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+
+        fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+            let mut command = self.command(args);
+            for (name, value) in envs {
+                command.env(name, value);
+            }
+            command.output().expect("run services")
+        }
+
+        /// `services start`, failing if it waits for the backgrounded docker runs: a watchdog releases
+        /// them after 5 s (a cap, not a measurement) and the test fails.
+        fn start(&self, args: &[&str], envs: &[(&str, &str)]) -> (Option<i32>, String, bool) {
+            let out_path = self.job.dir.join("start.out");
+            let err_path = self.job.dir.join("start.err");
+            let mut command = self.command(args);
+            for (name, value) in envs {
+                command.env(name, value);
+            }
+            let out_file = fs::File::create(&out_path).expect("create out");
+            let err_file = fs::File::create(&err_path).expect("create err");
+            let mut child = command.stdout(Stdio::from(out_file)).stderr(Stdio::from(err_file)).spawn().expect("spawn services start");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let status = child.wait().expect("wait");
+                let _ = tx.send(status);
+            });
+            let (status, timed_out) = if let Ok(status) = rx.recv_timeout(Duration::from_secs(5)) {
+                (status, false)
+            } else {
+                let _ = fs::write(self.fake.join("go"), "");
+                (rx.recv().expect("the child ends after go"), true)
+            };
+            waiter.join().expect("waiter");
+            let text =
+                format!("{}{}", fs::read_to_string(&out_path).unwrap_or_default(), fs::read_to_string(&err_path).unwrap_or_default());
+            (status.code(), text, timed_out)
+        }
+
+        fn release(&self, majors: &[&str]) {
+            fs::write(self.fake.join("go"), "").expect("touch go");
+            let state = self.fake.join("ci-services");
+            let expected: Vec<String> =
+                std::iter::once("ci-valkey".to_owned()).chain(majors.iter().map(|major| format!("ci-postgres-{major}"))).collect();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if expected.iter().all(|name| state.join(format!("{name}.rc")).is_file()) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            panic!("runs did not finish");
+        }
+    }
+
+    #[test]
+    fn services_start_returns_and_wait_checks_health() {
+        let svc = Svc::new("services-basic");
+        let (code, text, timed_out) = svc.start(&["services", "start", "15", "17"], &[]);
+        assert!(!timed_out, "start held the step until the runs finished: {text}");
+        assert_eq!(code, Some(0), "{text}");
+        assert_eq!(text, "services: starting postgres 15 17 and valkey/valkey:8\n");
+        svc.release(&["15", "17"]);
+        let out = svc.run(&["services", "wait"], &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "services: healthy\n");
+        for major in ["15", "17"] {
+            let args = fs::read_to_string(svc.fake.join(format!("args.ci-postgres-{major}"))).expect("args");
+            let args = args.trim_end();
+            assert!(args.contains(&format!("-p 54{major}:5432 ")), "{args}");
+            assert!(args.contains("pg_isready -U rb -h localhost"), "{args}");
+            assert!(args.ends_with(&format!(" postgres:{major}")), "{args}");
+        }
+        let valkey = fs::read_to_string(svc.fake.join("args.ci-valkey")).expect("args");
+        let valkey = valkey.trim_end();
+        assert!(valkey.contains("-p 6379:6379 "), "{valkey}");
+        assert!(valkey.ends_with(" valkey/valkey:8"), "{valkey}");
+        let mut removed: Vec<String> =
+            fs::read_to_string(svc.fake.join("removed")).expect("removed").lines().map(ToOwned::to_owned).collect();
+        removed.sort();
+        assert_eq!(removed, ["ci-postgres-15", "ci-postgres-17", "ci-valkey"]);
+    }
+
+    #[test]
+    fn services_wait_fails_by_name_on_failed_unhealthy_stopped_and_deadline() {
+        let svc = Svc::new("services-wait");
+        // A failed run.
+        fs::write(svc.fake.join("rc.ci-valkey"), "1\n").expect("rc");
+        let (code, text, timed_out) = svc.start(&["services", "start", "15"], &[]);
+        assert!(!timed_out && code == Some(0), "{text}");
+        svc.release(&["15"]);
+        let out = svc.run(&["services", "wait"], &[("SERVICES_WAIT", "20")]);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("ci-valkey failed"), "{said}");
+        assert!(said.contains("pulled ci-valkey"), "{said}");
+
+        // Unhealthy.
+        svc.reset();
+        fs::write(svc.fake.join("state.ci-postgres-18"), "running unhealthy\n").expect("state");
+        let (code, _text, timed_out) = svc.start(&["services", "start", "16", "18"], &[]);
+        assert!(!timed_out && code == Some(0));
+        svc.release(&["16", "18"]);
+        let out = svc.run(&["services", "wait"], &[("SERVICES_WAIT", "20")]);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("ci-postgres-18 unhealthy"), "{said}");
+
+        // Stopped before its first health check.
+        svc.reset();
+        fs::write(svc.fake.join("state.ci-valkey"), "exited starting\n").expect("state");
+        let (code, _text, timed_out) = svc.start(&["services", "start", "16"], &[]);
+        assert!(!timed_out && code == Some(0));
+        svc.release(&["16"]);
+        let out = svc.run(&["services", "wait"], &[("SERVICES_WAIT", "20")]);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("ci-valkey stopped"), "{said}");
+
+        // Still starting at the deadline: fails, naming who.
+        svc.reset();
+        fs::write(svc.fake.join("state.ci-postgres-18"), "running starting\n").expect("state");
+        let (code, _text, timed_out) = svc.start(&["services", "start", "17", "18"], &[]);
+        assert!(!timed_out && code == Some(0));
+        svc.release(&["17", "18"]);
+        let out = svc.run(&["services", "wait"], &[("SERVICES_WAIT", "0")]);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("not healthy after 0s: ci-postgres-18 (starting)"), "{said}");
+
+        // Usage: SERVICES_WAIT must be whole seconds; wait and tls need a start first.
+        let out = svc.run(&["services", "wait"], &[("SERVICES_WAIT", "2m")]);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(said.contains("SERVICES_WAIT is whole seconds, not '2m'"), "{said}");
+        fs::remove_dir_all(svc.fake.join("ci-services")).expect("remove state");
+        for args in [
+            vec!["services", "wait"],
+            vec!["services", "tls", svc.certs.to_str().expect("utf8")],
+            vec!["services", "start"],
+            vec!["services", "start", "15 16"],
+        ] {
+            let out = svc.run(&args, &[]);
+            assert_ne!(out.status.code(), Some(0), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn services_tls_reaches_every_postgres_and_fails_when_ssl_stays_off() {
+        let svc = Svc::new("services-tls");
+        let certs = svc.certs.to_str().expect("utf8");
+        let out = svc.run(&["services", "tls", certs], &[]);
+        assert_ne!(out.status.code(), Some(0), "tls without a certificate must fail");
+        fs::write(svc.certs.join("cert.pem"), "cert").expect("cert");
+        fs::write(svc.certs.join("key.pem"), "key").expect("key");
+        let (code, _text, timed_out) = svc.start(&["services", "start", "15", "18"], &[]);
+        assert!(!timed_out && code == Some(0));
+        svc.release(&["15", "18"]);
+        let out = svc.run(&["services", "tls", certs], &[]);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        let mut copied: Vec<String> = fs::read_to_string(svc.fake.join("copied")).expect("copied").lines().map(ToOwned::to_owned).collect();
+        copied.sort();
+        assert_eq!(copied, ["ci-postgres-15:/var/lib/postgresql/tls", "ci-postgres-18:/var/lib/postgresql/tls"]);
+        // ssl staying off fails, naming the server; the stand-in sleep makes the retries immediate.
+        fs::write(svc.fake.join("ssl.ci-postgres-18"), "off\n").expect("ssl");
+        let out = svc.run(&["services", "tls", certs], &[]);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("ci-postgres-18 did not turn ssl on"), "{said}");
+    }
+}
+
+mod runner_cmd {
+    use super::*;
+    use std::process::{Output, Stdio};
+
+    type RunnerCase<'a> = (Vec<(&'a str, &'a str)>, &'a str, &'a str, bool);
+
+    fn runner_run(cwd: &Path, out_file: &Path, envs: &[(&str, &str)]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-setup"));
+        command.args(["runner", "macos", "macos-latest"]).current_dir(cwd).env("GITHUB_OUTPUT", out_file).stdin(Stdio::null());
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        command.output().expect("run runner")
+    }
+
+    #[test]
+    fn runner_picks_the_pool_only_at_home_for_its_own_code() {
+        let job = Job::new("runner");
+        let repo = job.dir.join("repo");
+        fs::create_dir_all(repo.join(".github")).expect("mkdir");
+        fs::write(repo.join(".github/home-repository"), "home/repo\n").expect("write home");
+        let out_file = job.dir.join("runner.out");
+        let pool = r#"["self-hosted","macOS"]"#;
+        let cases: Vec<RunnerCase<'_>> = vec![
+            // No pool: hosted, silently, wherever it runs.
+            (vec![("REPO", "home/repo")], r#"macos="macos-latest""#, "", true),
+            (vec![("REPO", "someone/fork")], r#"macos="macos-latest""#, "", true),
+            // The pool, at home, for the repository's own code.
+            (vec![("POOL", pool), ("REPO", "home/repo")], r#"macos=["self-hosted","macOS"]"#, "::notice title=Runner pool::", true),
+            (
+                vec![("POOL", pool), ("REPO", "home/repo"), ("HEAD_REPO", "home/repo")],
+                r#"macos=["self-hosted","macOS"]"#,
+                "::notice title=Runner pool::",
+                true,
+            ),
+            (
+                vec![("POOL", r#" [ "self-hosted" , "macOS" ] "#), ("REPO", "home/repo")],
+                r#"macos=["self-hosted","macOS"]"#,
+                "::notice title=Runner pool::",
+                true,
+            ),
+            // Transferred, renamed or forked with the variable set: hosted, with a warning naming both.
+            (
+                vec![("POOL", pool), ("REPO", "new-owner/repo")],
+                r#"macos="macos-latest""#,
+                "::warning title=Runner pool skipped::macos runs on macos-latest: the pool serves home/repo and this is new-owner/repo.",
+                true,
+            ),
+            // A fork's pull request: hosted, with a notice.
+            (
+                vec![("POOL", pool), ("REPO", "home/repo"), ("HEAD_REPO", "someone/fork")],
+                r#"macos="macos-latest""#,
+                "::notice title=Runner pool skipped::macos runs on macos-latest: a pull request from someone/fork",
+                true,
+            ),
+            // Default home comes from .github/home-repository, trimming whitespace.
+            (vec![("POOL", pool), ("REPO", "home/repo")], r#"macos=["self-hosted","macOS"]"#, "::notice title=Runner pool::", true),
+            // A malformed variable fails the job instead of guessing.
+            (vec![("POOL", "self-hosted"), ("REPO", "home/repo")], "", "::error title=Runner pool::", true),
+            (vec![("POOL", "[]"), ("REPO", "home/repo")], "", "::error title=Runner pool::", true),
+            (vec![("POOL", r#"["self-hosted",1]"#), ("REPO", "home/repo")], "", "::error title=Runner pool::", true),
+        ];
+        for (index, (envs, want_out, want_stdout, spaced_home)) in cases.into_iter().enumerate() {
+            let _ = fs::write(&out_file, "");
+            let mut command_envs = envs.clone();
+            // An empty HOME_REPO falls back to the file as the shell's :- does; one case has spaces around the name.
+            let home = if spaced_home { " home/repo \n" } else { "home/repo\n" };
+            fs::write(repo.join(".github/home-repository"), home).expect("write home");
+            command_envs.push(("HOME_REPO", ""));
+            let out = runner_run(&repo, &out_file, &command_envs);
+            let got = fs::read_to_string(&out_file).unwrap_or_default();
+            assert_eq!(got.trim_end_matches('\n'), want_out, "case {index}: {envs:?}: {}", String::from_utf8_lossy(&out.stderr));
+            let printed = String::from_utf8_lossy(&out.stdout);
+            assert!(printed.starts_with(want_stdout), "case {index}: got {printed:?}, want {want_stdout:?}");
+            if want_out.is_empty() {
+                assert_ne!(out.status.code(), Some(0), "case {index} should fail");
+            } else {
+                assert_eq!(out.status.code(), Some(0), "case {index}: {printed}");
+            }
+        }
+        // Without GITHUB_OUTPUT the line goes to stdout.
+        let out = Command::new(env!("CARGO_BIN_EXE_ci-setup"))
+            .args(["runner", "macos", "macos-latest"])
+            .current_dir(&repo)
+            .env_remove("GITHUB_OUTPUT")
+            .env_remove("POOL")
+            .env("REPO", "home/repo")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run runner");
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "macos=\"macos-latest\"\n");
+    }
+}
+
 #[test]
 fn license_is_one_choice_everywhere() {
     let root = env!("CARGO_MANIFEST_DIR");
