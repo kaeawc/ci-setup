@@ -29,8 +29,15 @@ Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dep
   pure; `Real` alone runs the step and removes paths, only inside the target dir and never through a symlink.
 - `src/pin.rs`: `ci-setup pin`: the release run's pinning commit, made with the git data API, and the checks on a
   tag that exists already. The port of `scripts/pin-binary.sh` and `scripts/pin.js`.
-- `src/tools.rs`: `--tool`: a sibling tool that `tools.json` pins, downloaded, checked against its SHA-256, unpacked by
-  the system's `tar` and moved in place under its name. A tool's failure is never only a warning.
+- `src/tools.rs`: `--tool` (from `tools.json`) and `ci-setup tools` (from `ci/tools.txt` and `ci/tools.sha256`):
+  version and installer arguments, the checked binary `path`, and `install` onto `$GITHUB_PATH`; actionlint is a
+  pinned release of its own. A tool's failure is never only a warning.
+- `src/apt.rs`: `ci-setup apt <package>...`: the fast apt install (no recommends/fsync/pty/prompts/needrestart/man-db
+  rebuild) with the image-index retry, the port of rust-build's `apt-install.sh`.
+- `src/services.rs`: `ci-setup services start|wait|tls`: Postgres majors and Valkey containers in the background, the
+  health wait and the TLS reload, the port of `services.sh`.
+- `src/runner.rs`: `ci-setup runner <id> <hosted>`: the self-hosted pool only for the home repository's own code,
+  never for a fork's pull request, the port of `runner.sh`.
 - `src/workspace.rs`: `ci-setup workspace-cache`: the workspace members' build artifacts packed per main commit
   (`pack`/`unpack` a directory holding `ws.tar` and the checkout's `files` list, `trim` before the dependencies
   are saved), in both cargo layouts (up to 1.99 `.fingerprint/`/`build/`/`deps/` entries and 1.100

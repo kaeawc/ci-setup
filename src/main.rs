@@ -1,5 +1,6 @@
 //! Gets a CI job ready in one step: the code, the pinned Rust toolchain and the dependency cache, at the same time.
 
+mod apt;
 mod caches;
 mod cap;
 mod code;
@@ -13,7 +14,9 @@ mod place;
 mod plan;
 mod prune;
 mod recover;
+mod runner;
 mod say;
+mod services;
 mod target;
 mod tools;
 mod unpack;
@@ -55,7 +58,8 @@ use unpack::Stage;
                   error, 10 `prune` found no usable cargo messages and deleted nothing, 11 a tool could not be downloaded, checked or \
                   unpacked. After several failures it is the code's, then the toolchain's, then the dependencies', then the tools'. With \
                   --cache-failure warn, 5, 6 and 7 are a warning and 0. `recover` exits with its command's status. \
-                  `host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when rustc cannot be run. `workspace-cache` is 1 on an operational failure and 2 on bad usage. `pin` is 1 on any failure and 2 on bad usage."
+                  `host enabled` is 1 when the mode is off, `host preflight` when free space is short, and `host prune` when rustc cannot be run. `workspace-cache` is 1 on an operational failure and 2 on bad usage. `pin` is 1 on any failure and 2 on bad usage. \
+                  `tools`, `apt`, `services` and `runner` are 1 on an operational failure and 2 on bad usage."
 )]
 struct Cli {
     /// The full commit id to check out [default: the run's]
@@ -116,6 +120,116 @@ enum Step {
     /// this version and the SHA-256s of the archives in the dist directory. Writes `sha=<commit>` to
     /// `$GITHUB_OUTPUT`. The port of `scripts/pin-binary.sh` and `scripts/pin.js`.
     Pin(Pin),
+    /// The tools `ci/tools.txt` and `ci/tools.sha256` pin: their versions, installer arguments, checked
+    /// binary paths and installing them onto the PATH. The port of `pinned-binary.sh`, `tools.sh` and
+    /// `actionlint.sh`.
+    Tools(ToolArgs),
+    /// Installs Debian packages on a throwaway CI VM, fast. The port of `apt-install.sh`.
+    Apt(Apt),
+    /// Starts, waits for and turns TLS on for Postgres and Valkey containers. The port of `services.sh`.
+    Services(Services),
+    /// Picks a job's `runs-on`: the self-hosted pool for the home repository's own code only. The port
+    /// of `runner.sh`.
+    Runner(RunnerArgs),
+}
+
+#[derive(Args)]
+struct ToolArgs {
+    #[command(subcommand)]
+    command: ToolCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ToolCommand {
+    /// Prints the pinned version of a tool from ci/tools.txt.
+    Version {
+        /// The tool's name in ci/tools.txt.
+        #[arg(value_name = "TOOL")]
+        tool: String,
+    },
+    /// Prints taiki-e/install-action input (`tool@version,...`) for the named tools.
+    InstallAction {
+        #[arg(value_name = "TOOL")]
+        tools: Vec<String>,
+    },
+    /// As install-action, leaving shellcheck out when the shellcheck on PATH is the pinned version.
+    InstallMissing {
+        #[arg(value_name = "TOOL")]
+        tools: Vec<String>,
+    },
+    /// Prints cargo binstall input (`crate@version ...`) for the named tools.
+    Binstall {
+        #[arg(value_name = "TOOL")]
+        tools: Vec<String>,
+    },
+    /// Prints the path of a pinned tool's checked binary, downloading it once into `PINNED_DIR` or `target/tools`.
+    Path {
+        /// `owner/name`, or a bare name released by tinkworks.
+        #[arg(value_name = "TOOL")]
+        tool: String,
+    },
+    /// Downloads, checks and installs the named pinned tools into DIR (default $RUNNER_TEMP/ci-setup-tools)
+    /// and adds DIR to `GITHUB_PATH` when set. Actionlint is handled as its own pinned release.
+    Install {
+        /// Where the binaries go; default `PINNED_DIR`, else `RUNNER_TEMP/ci-setup-tools`, else `target/tools`.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        #[arg(value_name = "TOOL", required = true)]
+        tools: Vec<String>,
+    },
+}
+
+#[derive(Args)]
+struct Apt {
+    /// Debian packages to install.
+    #[arg(value_name = "PACKAGE", required = true)]
+    packages: Vec<String>,
+}
+
+#[derive(Args)]
+struct Services {
+    #[command(subcommand)]
+    command: ServicesCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ServicesCommand {
+    /// Pull and start Postgres for each major and Valkey in the background; returns at once.
+    Start {
+        /// Postgres majors, two digits each (17 starts postgres:17 on port 5417).
+        #[arg(value_name = "MAJOR", required = true)]
+        majors: Vec<String>,
+    },
+    /// Block until all started containers are healthy.
+    Wait,
+    /// Turn TLS on in every Postgres, with `cert.pem` and `key.pem` from `CERT_DIR`.
+    Tls {
+        /// Directory holding `cert.pem` and `key.pem`.
+        #[arg(value_name = "CERT_DIR")]
+        cert_dir: String,
+    },
+    /// Runs one docker run in the background and writes its exit code (used by start).
+    #[command(hide = true)]
+    Launch {
+        #[arg(long, value_name = "LOG")]
+        log: PathBuf,
+        #[arg(long, value_name = "RC")]
+        rc: PathBuf,
+        #[arg(long, value_name = "NAME")]
+        name: String,
+        #[arg(value_name = "DOCKER", trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        docker: Vec<String>,
+    },
+}
+
+#[derive(Args)]
+struct RunnerArgs {
+    /// The output name, written as `ID=<runs-on JSON>`.
+    #[arg(value_name = "ID")]
+    id: String,
+    /// The hosted runner label used when the pool isn't used.
+    #[arg(value_name = "HOSTED")]
+    hosted: String,
 }
 
 #[derive(Args)]
@@ -328,7 +442,27 @@ fn main() -> ExitCode {
             say::log("--tool does not go with pin: it only makes the pinning commit");
             Err(Kind::Usage)
         }
+        Some(Step::Tools(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with tools: it already gets its tools from ci/tools.txt");
+            Err(Kind::Usage)
+        }
+        Some(Step::Apt(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with apt: it only installs system packages");
+            Err(Kind::Usage)
+        }
+        Some(Step::Services(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with services: it only starts containers");
+            Err(Kind::Usage)
+        }
+        Some(Step::Runner(_)) if !cli.tool.is_empty() => {
+            say::log("--tool does not go with runner: it only picks a runner");
+            Err(Kind::Usage)
+        }
         Some(Step::Pin(step)) => return pin::run(&step.version, &step.release, &step.dist),
+        Some(Step::Tools(step)) => return tools::run_command(&step.command),
+        Some(Step::Apt(step)) => return apt::run(&step.packages),
+        Some(Step::Services(step)) => return services::run(&step.command),
+        Some(Step::Runner(step)) => return runner::run(&step.id, &step.hosted),
         Some(Step::WorkspaceCache(step)) => {
             return workspace::run(match &step.command {
                 WorkspaceCacheCommand::Pack { dir } => workspace::Action::Pack(dir.clone()),

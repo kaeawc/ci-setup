@@ -244,6 +244,46 @@ failing test, ends as it would have. It replaces rust-build's `scripts/ci/recove
   retry.
 - The action's binary has `recover` from the first release after 0.3.5.
 
+## Pinned tools, apt packages, services and the runner
+
+Four setup steps are ports of rust-build's `scripts/ci/` helpers, so a repository need not carry them as bash:
+
+- **`ci-setup tools`** reads `ci/tools.txt` (`<tool> <version> [crate|-]` lines) and `ci/tools.sha256`
+  (`<sha256>  <archive>` lines) in the current directory:
+  - `tools version <tool>` prints the pinned version.
+  - `tools install-action <tool>...` prints `tool@version,...` for `taiki-e/install-action`;
+    `tools install-missing` is the same, leaving shellcheck out when the shellcheck on `PATH` is the pinned version.
+  - `tools binstall <tool>...` prints `crate@version ...` for `cargo binstall`, skipping rows whose crate is `-`.
+  - `tools path <owner/name|tool>` prints the path of a checked binary, downloading it once into `PINNED_DIR`
+    (or `target/tools`) as `<name>-<sha256>`. The archive is `<name>-<target>-v<version>.tar.gz` from
+    `$GITHUB_SERVER_URL/<owner>/<name>/releases/download/v<version>/` (github.com by default); a bare name is
+    released by tinkworks.
+  - `tools install [--dir DIR] <tool>...` downloads, checks and installs the named tools into `DIR` (default
+    `PINNED_DIR`, else `$RUNNER_TEMP/ci-setup-tools`, else `target/tools`), printing `<tool> <version>` for each and
+    appending `DIR` to `$GITHUB_PATH` when set. `actionlint` is one more pinned tool: its archive is
+    `actionlint_<version>_<os>_<arch>.tar.gz` from rhysd/actionlint, and an existing `DIR/actionlint -version` at
+    the pinned version is kept without downloading.
+
+  Exit codes: 0 done, 1 a pin, download, checksum or extraction failed, 2 bad usage.
+- **`ci-setup apt <package>...`** installs Debian packages on a throwaway CI VM the way `apt-install.sh` did: no
+  recommends, no fsync per file, no pty, no prompts, no needrestart, and the man-db marker (`MAN_DB_AUTO_UPDATE`,
+  else `/var/lib/man-db/auto-update`) removed so no index rebuild follows. It tries the runner image's package index
+  first, and only on failure runs `apt-get update` (whose status is ignored) and tries the install again. It prints
+  `apt-install: pkg... in N s`. Exit code: the failing install's status (1 when a command can't start), 2 without
+  packages.
+- **`ci-setup services start <major>... | wait | tls <cert-dir>`** is the port of `services.sh`: `start` pulls and
+  starts `postgres:<major>` as `ci-postgres-<major>` on port `54<major>` and `valkey/valkey:8` as `ci-valkey` on
+  6379 in the background, returning at once; `wait` blocks until all are healthy or fails at once naming a failed,
+  unhealthy or stopped container, else after `SERVICES_WAIT` seconds (default 120); `tls <cert-dir>` copies
+  `cert.pem` and `key.pem` into every Postgres and reloads, failing if ssl doesn't turn on. State lives under
+  `$RUNNER_TEMP/ci-services` (else `$TMPDIR/ci-services`). Exit codes: 0 done, 1 a container or TLS failure, 2 bad
+  usage.
+- **`ci-setup runner <id> <hosted-label>`** writes `<id>=<runs-on JSON>` to `$GITHUB_OUTPUT` (or stdout), choosing the
+  self-hosted pool from `POOL` (a JSON array of labels) only when `REPO` is the home repository (`HOME_REPO`, else
+  `.github/home-repository`) and no fork pull request is being built (`HEAD_REPO`). It prints a notice when the pool
+  is used or skipped for a fork's PR, a warning naming both repositories when `REPO` isn't home, and fails (1) on a
+  malformed pool instead of guessing.
+
 ## The sibling tools
 
 `tools.json`, beside `binary.json`, pins one version of each of the other tinkworks tools (repo-rules, lock-rules,
