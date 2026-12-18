@@ -1,2 +1,6 @@
 [default]
 locale = "en-us"
+
+[default.extend-words]
+# tinkworks/mek, whose pipeline is mek/pull-request.js.
+mek = "mek"
